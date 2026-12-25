@@ -7,7 +7,10 @@ A web page that boots an unmodified Linux 7.4 kernel and stock Arch Linux with s
 emulator written in Rust translates x86-64 code to WebAssembly while it runs. pacman works
 without a server of its own, and the running machine is saved in the browser: close the page, and
 the next visit goes on where you stopped. It is tested in Chromium. It also runs on a phone,
-slowly. See [PLAN.md](PLAN.md) for the design, speed and limits.
+slowly.
+
+Known limits: one CPU, a text terminal only, no HTTPS from inside the machine (use `http://`, which
+the page upgrades), and no connections to sites that do not allow web pages. Root has no password.
 
 ## Compared with unkernel
 
