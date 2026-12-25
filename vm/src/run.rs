@@ -58,7 +58,7 @@ struct Pending {
     covers: Vec<u64>,
     /// How often one of them became hot in the meantime.
     hits: u32,
-    func: Vec<u8>,
+    func: crate::wasm::Code,
     pages: Vec<(u64, u64, u32)>,
     keep: Vec<Box<Insn>>,
 }
@@ -225,6 +225,10 @@ impl Cpu {
         }
         cache.stats.interpreted_blocks += 1;
         let code = &slot.code;
+        if helpers::PROFILE && self.compile.is_none() {
+            // Without the compiler: instructions run in each block.
+            *cache.entry_rips.entry((self.rip, 0)).or_default() += code.len() as u64;
+        }
         if code.is_empty() {
             if let Err(e) = self.step_uncached() {
                 self.raise(e);
@@ -294,7 +298,7 @@ impl Cpu {
     /// Load the waiting regions as one module.
     fn load_regions(&mut self, cache: &mut BlockCache) {
         let t0 = self.bus.now_ns();
-        let funcs: Vec<&[u8]> = cache.pending.iter().map(|p| &p.func[..]).collect();
+        let funcs: Vec<&crate::wasm::Code> = cache.pending.iter().map(|p| &p.func).collect();
         let wasm = crate::jit::link(&funcs);
         let count = funcs.len() as u32;
         let mut first = 0;

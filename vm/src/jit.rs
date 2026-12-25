@@ -200,13 +200,13 @@ struct Emit<'a> {
 }
 
 /// Combine compiled regions into one module.
-pub fn link(funcs: &[&[u8]]) -> Vec<u8> {
+pub fn link(funcs: &[&Code]) -> Vec<u8> {
     module(IMPORTS, (&[I32], &[I32]), funcs)
 }
 
 pub struct Compiled {
     /// One function, to be passed to `link`.
-    pub func: Vec<u8>,
+    pub func: Code,
     /// Decoded instructions the generated code points at; must outlive it.
     pub keep: Vec<Box<Insn>>,
 }
@@ -249,7 +249,7 @@ pub fn compile(r: &Region, cpu: *const Cpu, user: bool) -> Compiled {
     e.body();
     e.solve_kinds();
     e.plan_groups();
-    e.c.0.clear();
+    e.c = Code::default();
     e.keep.clear();
     e.body();
     let body = std::mem::take(&mut e.c);
@@ -266,12 +266,12 @@ pub fn compile(r: &Region, cpu: *const Cpu, user: bool) -> Compiled {
     }
     let mut c = std::mem::take(&mut e.c);
     c.ops(&[0x02, VOID]);
-    c.ops(&body.0);
+    c.append(&body);
     c.op(0x0b);
     e.c = c;
     e.exit_sequence();
     e.c.op(0x0b);
-    Compiled { func: function(LOCALS, &e.c.0), keep: e.keep }
+    Compiled { func: function(LOCALS, &e.c), keep: e.keep }
 }
 
 /// `(flags read, flags overwritten)` for liveness; unknown instructions read everything.
@@ -462,6 +462,14 @@ impl Emit<'_> {
         self.c.ops(&[0x04, ty]);
         self.labels.push(Label::Plain);
     }
+    fn likely(&mut self, ty: u8) {
+        self.c.hint(true);
+        self.begin_if(ty);
+    }
+    fn unlikely(&mut self, ty: u8) {
+        self.c.hint(false);
+        self.begin_if(ty);
+    }
     fn begin_else(&mut self) {
         self.c.op(0x05);
     }
@@ -618,6 +626,7 @@ impl Emit<'_> {
         c.get(ST);
         c.op(I32_EQZ);
         c.op(I32_AND);
+        c.hint(true);
         c.ops(&[0x04, VOID]);
         for way in 0..2 {
             if way == 1 {
@@ -637,6 +646,7 @@ impl Emit<'_> {
             c.get(NEXT);
             entry(c, 0x29, 0);
             c.op(I64_EQ);
+            c.hint(way == 0);
             c.ops(&[0x04, VOID]);
             c.get(FUEL);
             entry(c, 0x28, 8);
@@ -656,7 +666,7 @@ impl Emit<'_> {
         if leave && i.op != 0xf4 {
             // Continue at the new RIP without a detour through the dispatcher, unless the
             // instruction faulted. The privilege level may have changed.
-            self.begin_if(VOID);
+            self.unlikely(VOID);
             self.c.i32(ST_POLL);
             self.c.set(ST);
             self.end_if();
@@ -681,7 +691,7 @@ impl Emit<'_> {
         } else if leave {
             self.c.op(0x1a);
         } else {
-            self.begin_if(VOID);
+            self.unlikely(VOID);
         }
         // The handler has already updated RIP and registers in memory.
         self.c.i32(0);
@@ -917,7 +927,7 @@ impl Emit<'_> {
         match self.access(size, write) {
             Access::Single => {
                 let t = self.probe(VA, size, acc);
-                self.begin_if(ty);
+                self.likely(ty);
                 self.host_addr(VA, t);
                 0
             }
@@ -935,7 +945,7 @@ impl Emit<'_> {
                 }
                 c.set(GA);
                 let t = self.probe(GA, span, if write { WR } else { RD });
-                self.begin_if(ty);
+                self.likely(ty);
                 self.host_addr(GA, t);
                 self.c.tee(local);
                 d as u32
@@ -944,7 +954,7 @@ impl Emit<'_> {
                 let g = &self.groups[k];
                 let (local, d) = (g.local.unwrap(), self.va.off - g.lo);
                 self.c.get(local);
-                self.begin_if(ty);
+                self.likely(ty);
                 self.c.get(local);
                 d as u32
             }
@@ -1008,7 +1018,7 @@ impl Emit<'_> {
         self.c.call(F_LD);
         self.c.i32(0);
         self.c.mem(0x28, self.cpu + offset_of!(Cpu, jit_fault) as u32);
-        self.begin_if(VOID);
+        self.unlikely(VOID);
         self.fault();
         self.end_if();
         self.end_if();
@@ -1023,7 +1033,7 @@ impl Emit<'_> {
         self.c.i32(size as i32);
         self.c.get(v);
         self.c.call(F_ST);
-        self.begin_if(VOID);
+        self.unlikely(VOID);
         self.fault();
         self.end_if();
         self.end_if();
@@ -1034,7 +1044,7 @@ impl Emit<'_> {
         self.begin_else();
         self.c.get(VA);
         self.c.call(F_LD128);
-        self.begin_if(VOID);
+        self.unlikely(VOID);
         self.fault();
         self.end_if();
         self.c.i32(0);
@@ -1052,7 +1062,7 @@ impl Emit<'_> {
         self.c.simd_mem(11, self.cpu + offset_of!(Cpu, jit_tmp) as u32);
         self.c.get(VA);
         self.c.call(F_ST128);
-        self.begin_if(VOID);
+        self.unlikely(VOID);
         self.fault();
         self.end_if();
         self.end_if();

@@ -68,7 +68,14 @@ fn main() {
     let trace = std::env::var_os("TRACE").is_some();
     let mut last = Instant::now();
     while c.bus.shutdown() == 0 {
-        while let Ok(b) = rx.try_recv() { c.bus.input(&b) }
+        while let Ok(b) = rx.try_recv() {
+            // With the `profile` feature: ^A clears the instruction counts, ^B prints them.
+            match b[0] {
+                1 => cache.entry_rips.clear(),
+                2 => cache.entry_rips.iter().for_each(|(k, n)| eprintln!("@{:x} {n}", k.0)),
+                _ => c.bus.input(&b),
+            }
+        }
         c.bus.service(&mut c.mem);
         if c.run(&mut cache, 20_000) == Stop::Halted {
             let (now, next) = (c.bus.now_ns(), c.bus.next_event_ns());

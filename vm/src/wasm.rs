@@ -1,7 +1,10 @@
 //! Minimal WebAssembly binary encoder.
 
 #[derive(Default)]
-pub struct Code(pub Vec<u8>);
+pub struct Code(pub Vec<u8>, pub Hints);
+
+/// Offsets of `if` instructions that are nearly always (true) or hardly ever taken.
+pub type Hints = Vec<(u32, bool)>;
 
 pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
@@ -107,27 +110,36 @@ impl Code {
         self.op(0x0d);
         uleb(&mut self.0, d as u64);
     }
+    /// Say which way the `if` that comes next goes.
+    pub fn hint(&mut self, likely: bool) {
+        self.1.push((self.0.len() as u32, likely));
+    }
+    pub fn append(&mut self, c: &Code) {
+        let at = self.0.len() as u32;
+        self.0.extend_from_slice(&c.0);
+        self.1.extend(c.1.iter().map(|h| (h.0 + at, h.1)));
+    }
     pub fn select(&mut self) {
         self.op(0x1b);
     }
 }
 
 /// The contents of a function with the given locals, as `module` expects them.
-pub fn function(locals: &[(u32, u8)], body: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(body.len() + 16);
-    uleb(&mut f, locals.len() as u64);
+pub fn function(locals: &[(u32, u8)], body: &Code) -> Code {
+    let mut f = Code::default();
+    uleb(&mut f.0, locals.len() as u64);
     for (n, t) in locals {
-        uleb(&mut f, *n as u64);
-        f.push(*t);
+        uleb(&mut f.0, *n as u64);
+        f.op(*t);
     }
-    f.extend(body);
+    f.append(body);
     f
 }
 
 /// Assemble a module that puts `funcs`, all of type `ty`, into table `m.t` from slot `m.b` on.
 /// It imports memory `m.m` and the functions in `imports` (name, params, results) from `e`.
-pub fn module(imports: &[(&str, &[u8], &[u8])], ty: (&[u8], &[u8]), funcs: &[&[u8]]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(funcs.iter().map(|f| f.len() + 8).sum::<usize>() + 512);
+pub fn module(imports: &[(&str, &[u8], &[u8])], ty: (&[u8], &[u8]), funcs: &[&Code]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(funcs.iter().map(|f| f.0.len() + 8).sum::<usize>() + 512);
     m.extend(b"\0asm\x01\0\0\0");
     let section = |m: &mut Vec<u8>, id: u8, c: Vec<u8>| {
         m.push(id);
@@ -165,11 +177,22 @@ pub fn module(imports: &[(&str, &[u8], &[u8])], ty: (&[u8], &[u8]), funcs: &[&[u
     uleb(&mut c, count);
     (0..count).for_each(|k| uleb(&mut c, imports.len() as u64 + k));
     section(&mut m, 9, c);
+    let mut c = b"\x19metadata.code.branch_hint".to_vec();
+    uleb(&mut c, funcs.iter().filter(|f| !f.1.is_empty()).count() as u64);
+    for (k, f) in funcs.iter().enumerate().filter(|(_, f)| !f.1.is_empty()) {
+        uleb(&mut c, (imports.len() + k) as u64);
+        uleb(&mut c, f.1.len() as u64);
+        for (at, likely) in &f.1 {
+            uleb(&mut c, *at as u64);
+            c.extend([1, *likely as u8]);
+        }
+    }
+    section(&mut m, 0, c);
     let mut c = vec![];
     uleb(&mut c, count);
     for f in funcs {
-        uleb(&mut c, f.len() as u64);
-        c.extend(*f);
+        uleb(&mut c, f.0.len() as u64);
+        c.extend(&f.0);
     }
     section(&mut m, 10, c);
     m
