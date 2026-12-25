@@ -26,7 +26,9 @@ pub struct Virtio {
     sel: usize,
     q: Vec<Queue>,
     /// Disk requests whose data the host is still fetching.
-    waiting: Vec<(u16, Vec<Desc>)>,
+    waiting: Vec<u16>,
+    /// When to report the network link as up again.
+    link_up_at: Option<u64>,
     /// Present in network devices, whose queues are receive (0) and transmit (1).
     pub net: Option<Net>,
 }
@@ -37,14 +39,21 @@ struct Desc {
     write: bool,
 }
 
+crate::fields!(Queue: num ready desc avail used last);
+crate::fields!(Virtio: config feat_sel status isr sel q waiting link_up_at);
+
 impl Queue {
-    /// Take the next buffer the guest made available: its head index and descriptors.
-    fn pop(&mut self, mem: &Mem) -> Option<(u16, Vec<Desc>)> {
+    /// Take the next buffer the guest made available: the index of its first descriptor.
+    fn pop(&mut self, mem: &Mem) -> Option<u16> {
         if !self.ready || self.num == 0 || self.last == mem.r16(self.avail + 2) {
             return None;
         }
         let head = mem.r16(self.avail + 4 + (self.last % self.num) as u64 * 2);
         self.last = self.last.wrapping_add(1);
+        Some(head)
+    }
+
+    fn chain(&self, mem: &Mem, head: u16) -> Vec<Desc> {
         let mut chain = Vec::new();
         let mut d = head;
         loop {
@@ -52,7 +61,7 @@ impl Queue {
             let flags = mem.r16(at + 12);
             chain.push(Desc { addr: mem.r64(at), len: mem.r32(at + 8), write: flags & 2 != 0 });
             if flags & 1 == 0 || chain.len() > self.num as usize {
-                return Some((head, chain));
+                return chain;
             }
             d = mem.r16(at + 14);
         }
@@ -81,6 +90,7 @@ impl Virtio {
             sel: 0,
             q: vec![Queue::default(); queues],
             waiting: Vec::new(),
+            link_up_at: None,
             net,
         }
     }
@@ -94,10 +104,32 @@ impl Virtio {
     }
 
     pub fn network() -> Self {
-        // CSUM, GUEST_CSUM, MAC, GUEST_TSO4, HOST_TSO4: neither side computes checksums, and
+        // CSUM, GUEST_CSUM, MAC, GUEST_TSO4, HOST_TSO4, STATUS: neither side computes checksums, and
         // segments of up to 64 KiB cross in one piece.
-        let features = 1 | 1 << 1 | 1 << 5 | 1 << 7 | 1 << 11;
-        Virtio::new(1, features, GUEST_MAC.to_vec(), 2, Some(Net::default()))
+        let features = 1 | 1 << 1 | 1 << 5 | 1 << 7 | 1 << 11 | 1 << 16;
+        let config = [&GUEST_MAC[..], &[1, 0]].concat(); // the link is up
+        Virtio::new(1, features, config, 2, Some(Net::default()))
+    }
+
+    /// Unplug the network cable for a moment. The guest then looks at the network afresh, and
+    /// in particular asks for the time.
+    pub fn replug(&mut self, now: u64) {
+        self.set_link(false);
+        self.link_up_at = Some(now + 300_000_000);
+    }
+    fn set_link(&mut self, up: bool) {
+        self.config[6] = up as u8;
+        self.isr |= 2; // configuration changed
+    }
+    pub fn tick(&mut self, now: u64) {
+        if self.link_up_at.is_some_and(|t| t <= now) {
+            self.link_up_at = None;
+            self.set_link(true);
+        }
+    }
+    pub fn deadline(&self) -> u64 {
+        let net = self.net.as_ref().map_or(u64::MAX, |n| n.deadline());
+        net.min(self.link_up_at.unwrap_or(u64::MAX))
     }
 
     pub fn irq(&self) -> bool {
@@ -163,11 +195,12 @@ impl Virtio {
     pub fn run_block(&mut self, mem: &mut Mem, host: &mut dyn Host) {
         let mut todo = std::mem::take(&mut self.waiting);
         todo.extend(std::iter::from_fn(|| self.q[0].pop(mem)));
-        for (head, chain) in todo {
+        for head in todo {
+            let chain = self.q[0].chain(mem, head);
             let (off, len) = block_range(&chain, mem);
             let flush = chain.first().is_some_and(|d| mem.r32(d.addr) == FLUSH);
             if flush && !host.disk_flush(head as u32) || len != 0 && !host.disk_ready(off, len, mem.r32(chain[0].addr) == 1) {
-                self.waiting.push((head, chain));
+                self.waiting.push(head);
                 continue;
             }
             let written = block_request(&chain, mem, host);
@@ -180,7 +213,8 @@ impl Virtio {
         let Some(net) = &mut self.net else { return };
         if sent {
             let now = host.now_ns();
-            while let Some((head, chain)) = self.q[1].pop(mem) {
+            while let Some(head) = self.q[1].pop(mem) {
+                let chain = self.q[1].chain(mem, head);
                 let mut frame = Vec::new();
                 for d in chain.iter().filter(|d| !d.write && d.len < 1 << 17) {
                     frame.extend(mem.slice(d.addr, d.len as usize).unwrap_or(&[]));
@@ -192,7 +226,8 @@ impl Virtio {
             }
         }
         while !net.frames.is_empty() {
-            let Some((head, chain)) = self.q[0].pop(mem) else { break };
+            let Some(head) = self.q[0].pop(mem) else { break };
+            let chain = self.q[0].chain(mem, head);
             let f = net.frames.pop_front().unwrap();
             let mut b = vec![0u8; NET_HEADER];
             b[0] = 2; // DATA_VALID

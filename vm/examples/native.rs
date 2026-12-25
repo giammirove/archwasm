@@ -15,8 +15,8 @@ struct NativeHost {
 }
 impl Host for NativeHost {
     fn now_ns(&mut self) -> u64 { self.t0.elapsed().as_nanos() as u64 }
-    fn unix_time(&mut self) -> u64 {
-        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
+    fn unix_ms(&mut self) -> u64 {
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
     }
     fn random(&mut self) -> u64 {
         self.seed = self.seed.wrapping_add(0x9e37_79b9_7f4a_7c15);

@@ -5,6 +5,7 @@ use crate::fpu::Fpu;
 use crate::jit::{JumpCache, JumpEnt};
 use crate::mem::Mem;
 use crate::mmu::{PageSet, Tlb};
+use crate::state::{Field, Stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exc {
@@ -43,6 +44,10 @@ pub trait Bus {
     fn input(&mut self, _bytes: &[u8]) {}
     /// Deliver network traffic and finished disk reads; called before each stretch of guest execution.
     fn service(&mut self, _mem: &mut Mem) {}
+    /// Save or restore the devices.
+    fn state(&mut self, _s: &mut crate::state::Stream) {}
+    /// The machine continues after having stood still for a while: let the guest notice.
+    fn resumed(&mut self) {}
     /// Report progress of an HTTP request. Returns how many bytes still wait for the guest, or
     /// `usize::MAX` once it has lost interest.
     fn http(&mut self, _id: u32, _ev: Option<crate::net::HttpEvent>) -> usize {
@@ -128,6 +133,9 @@ pub struct Cpu {
     pub bus: Box<dyn Bus>,
 }
 
+crate::fields!(Cpu: regs xmm rip cc_dst cc_src cc_op mxcsr rflags base sel cr0 cr2 cr3 cr4 efer
+    kernel_gs star lstar cstar sfmask tsc_aux pat tsc_offset gdt idt tr ldtr dr fpu halted shadow);
+
 /// Guest TSC frequency. The TSC is derived from host time, so 1 tick is 1 ns.
 pub const TSC_HZ: u64 = 1_000_000_000;
 
@@ -152,6 +160,24 @@ impl Cpu {
             c.dr[7] = 0x400;
             c
         }
+    }
+
+    /// Everything but RAM, for `restore`.
+    pub fn save(&mut self) -> Vec<u8> {
+        let mut s = Stream::save();
+        self.io(&mut s);
+        self.bus.state(&mut s);
+        s.finish()
+    }
+    /// Returns false if the state is unusable; the machine must then be thrown away.
+    pub fn restore(&mut self, state: Vec<u8>) -> bool {
+        let mut s = Stream::load(state);
+        if !s.bad {
+            self.io(&mut s);
+            self.bus.state(&mut s);
+        }
+        self.tlb.flush();
+        s.complete()
     }
 
     #[inline(always)]

@@ -103,20 +103,21 @@ function httpClient(report) {
 /**
  * @param {object} o
  * @param {BufferSource|WebAssembly.Module} o.core   compiled Rust core
- * @param {Uint8Array} o.kernel   vmlinux
+ * @param {Uint8Array} [o.kernel]   vmlinux; without it, fill in the RAM and call `load`
+ * @param {number} [o.now]  what the guest's clock starts from, in ms, when loading a saved state
  * @param {string} [o.append]  extra kernel options
  * @param {number} o.ramMb
  * @param {ReturnType<import('./disk.mjs').openDisk>} o.disk  pass the same one again after a reboot
  * @param {(bytes: Uint8Array) => void} o.onConsole
  */
-export async function createMachine({ core, kernel, append = '', ramMb, disk, onConsole, jit = true }) {
+export async function createMachine({ core, kernel = new Uint8Array(0), now = 0, append = '', ramMb, disk, onConsole, jit = true }) {
   let ex;
   const bytes = (p, n) => new Uint8Array(ex.memory.buffer, p >>> 0, n);
-  const t0 = performance.now();
+  let t0 = performance.now() - now;
 
   const host = {
     now_ns: () => (performance.now() - t0) * 1e6,
-    unix_time: () => Date.now() / 1000,
+    unix_ms: () => Date.now(),
     random_u32: () => crypto.getRandomValues(new Uint32Array(1))[0] | 0,
     console: (p, n) => onConsole(bytes(p, n).slice()),
     log: (p, n) => console.error(new TextDecoder().decode(bytes(p, n).slice())),
@@ -142,6 +143,8 @@ export async function createMachine({ core, kernel, append = '', ramMb, disk, on
   const cmd = new TextEncoder().encode(`${CMDLINE} ${append}`);
   const vm = ex.create(ramMb, disk.size / 512, put(kernel), kernel.length, put(cmd), cmd.length, jit ? 1 : 0);
 
+  const DIRTY_BATCH = 256;
+  const dirty = ex.alloc(DIRTY_BATCH * 4 + 4) + 3 & ~3;
   let stopped = false;
   let wake = null;
   disk.onReady = () => wake?.();
@@ -166,16 +169,41 @@ export async function createMachine({ core, kernel, append = '', ramMb, disk, on
       ex.input(vm, put(b), b.length);
       wake?.();
     },
-    stop() { stopped = true; },
-    /** Runs until the guest stops; resolves to 'poweroff', 'reboot' or 'stopped'. */
-    async run() {
+    stop() { stopped = true; wake?.(); },
+    ramMb,
+    /** Contents of a RAM page. */
+    page: (p) => bytes(ex.ram(vm) + p * 4096, 4096),
+    DIRTY_BATCH,
+    /** Up to DIRTY_BATCH changed RAM pages; fewer mean there are no others. */
+    takeDirty: () => new Uint32Array(ex.memory.buffer, dirty, ex.take_dirty(vm, dirty, DIRTY_BATCH)).slice(),
+    markDirty: (p) => ex.mark_dirty(vm, p),
+    now: () => performance.now() - t0,
+    /** Everything but RAM. */
+    saveState: () => { const n = ex.save_state(vm); return bytes(ex.saved_state(), n).slice(); },
+    /** Returns false if the state is from an incompatible version. */
+    load(state) {
+      if (!ex.load_state(vm, put(state), state.length)) return false;
+      ex.resumed(vm);
+      return true;
+    },
+    /** Runs until the guest stops, calling `between` regularly; resolves to 'poweroff', 'reboot' or 'stopped'. */
+    async run(between = () => {}) {
       const chan = new MessageChannel();
       const yieldNow = () => new Promise((r) => { chan.port1.onmessage = r; chan.port2.postMessage(0); });
+      let expected = performance.now();
       try { while (!stopped) {
+        // If the browser froze the page or the computer slept, the guest's clock stands still.
+        const late = performance.now() - expected;
+        if (late > 1000) {
+          t0 += late;
+          if (late > 10000) ex.resumed(vm);
+        }
         const until = performance.now() + 10;
         let r;
         do r = ex.run(vm, 20000); while (r === 0 && performance.now() < until);
         if (r < 0) return r === -2 ? 'reboot' : 'poweroff';
+        between();
+        expected = performance.now() + Math.max(0, r / 1000);
         if (r === 0) await yieldNow();
         else await new Promise((res) => {
           const t = setTimeout(done, r / 1000);

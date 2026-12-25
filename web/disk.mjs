@@ -2,13 +2,13 @@
 //
 // base:  size, ready(from, to) -> bool (starts fetching if false), read(off, out) -> bool,
 //        onReady: called when something arrived
-// store: find(block) -> slot or undefined, read(slot, out, at), add(block, data),
-//        write(slot, data, at), flush() -> a promise if that takes time; optionally ready(slot, count) -> bool and onReady,
-//        as for the base
+// store: from state.mjs
 
-export const BLOCK = 4096;
+import { PAGE, createStore, memoryFiles } from './state.mjs';
 
-export function openDisk(base, store = memoryStore()) {
+const BLOCK = PAGE;
+
+export function openDisk(base, store = createStore(memoryFiles())) {
   const flushes = new Map(); // by request: whether it has finished
   /** Split [off, off + n) into runs that come from one place, contiguous there. */
   function* runs(off, n) {
@@ -29,15 +29,19 @@ export function openDisk(base, store = memoryStore()) {
   const disk = {
     size: base.size,
     onReady: () => {},
+    onWrite: () => {},
+    /** Makes writes durable; may return a promise. */
+    onFlush: () => null,
     ready(off, n, write) {
       let ok = true;
       for (const r of runs(off, n)) {
+        const whole = write && r.at === 0 && r.len % BLOCK === 0;
         if (r.slot !== undefined) {
-          if (store.ready && !store.ready(r.slot, Math.ceil((r.at + r.len) / BLOCK))) ok = false;
+          if (!whole && !store.ready(r.slot, Math.ceil((r.at + r.len) / BLOCK))) ok = false;
           continue;
         }
         // Writes of whole blocks do not depend on the old contents.
-        if (write && r.at === 0 && r.len % BLOCK === 0) continue;
+        if (whole) continue;
         if (!base.ready(off + r.k, off + r.k + r.len)) ok = false;
       }
       return ok;
@@ -51,27 +55,30 @@ export function openDisk(base, store = memoryStore()) {
       return true;
     },
     write(off, src) {
+      try { return disk.change(off, src); } catch { return false; } // storage is full: an I/O error
+    },
+    change(off, src) {
       for (let k = 0; k < src.length;) {
         const at = (off + k) % BLOCK;
         const nr = (off + k - at) / BLOCK;
         const part = src.subarray(k, k + BLOCK - at);
-        const slot = store.find(nr);
-        if (slot !== undefined) store.write(slot, part, at);
-        else if (part.length === BLOCK) store.add(nr, part);
+        if (part.length === BLOCK) store.put(nr, part);
+        else if (store.find(nr) !== undefined) store.patch(nr, part, at);
         else {
           const whole = new Uint8Array(BLOCK);
           if (!base.read(nr * BLOCK, whole)) return false;
           whole.set(part, at);
-          store.add(nr, whole);
+          store.put(nr, whole);
         }
         k += part.length;
       }
+      disk.onWrite();
       return true;
     },
     /** Returns whether the flush is done. If not, `onReady` tells when to ask again. */
     flush(id) {
       if (!flushes.has(id)) {
-        const promise = store.flush();
+        const promise = disk.onFlush();
         if (!promise) return true;
         flushes.set(id, false);
         promise.then(() => { flushes.set(id, true); disk.onReady(); });
@@ -83,182 +90,14 @@ export function openDisk(base, store = memoryStore()) {
   return disk;
 }
 
-/** Changes that last as long as the page. */
-export function memoryStore() {
-  const slots = new Map(), blocks = [];
-  return {
-    find: (nr) => slots.get(nr),
-    read(slot, out, at) {
-      for (let k = 0; k < out.length; slot++, at = 0) {
-        const part = blocks[slot].subarray(at, at + out.length - k);
-        out.set(part, k);
-        k += part.length;
-      }
-    },
-    add(nr, data) { slots.set(nr, blocks.push(data.slice()) - 1); },
-    write(slot, data, at) { blocks[slot].set(data, at); },
-    flush() {},
-  };
-}
-
-/**
- * Changes kept in two files. `data` holds the changed blocks in order of first change, `index`
- * the block number of each as a 32-bit integer. Numbers are only written by `flush`, after the
- * data they refer to, so after a crash the disk has everything up to the last flush.
- * Both are FileSystemSyncAccessHandles.
- */
-export function fileStore(data, index) {
-  const slots = new Map();
-  const saved = new Uint32Array(Math.floor(index.getSize() / 4));
-  index.read(new Uint8Array(saved.buffer), { at: 0 });
-  saved.forEach((nr, slot) => slots.set(nr, slot));
-  let count = saved.length;
-  let fresh = [];
-  const all = (n, want) => { if (n !== want) throw new Error('the browser could not access the saved disk'); };
-  return {
-    find: (nr) => slots.get(nr),
-    read(slot, out, at) { all(data.read(out, { at: slot * BLOCK + at }), out.length); },
-    add(nr, b) {
-      all(data.write(b, { at: count * BLOCK }), BLOCK);
-      slots.set(nr, count++);
-      fresh.push(nr);
-    },
-    write(slot, b, at) { all(data.write(b, { at: slot * BLOCK + at }), b.length); },
-    flush() {
-      data.flush();
-      if (!fresh.length) return;
-      const b = new Uint8Array(Uint32Array.from(fresh).buffer);
-      all(index.write(b, { at: (count - fresh.length) * 4 }), b.length);
-      index.flush();
-      fresh = [];
-    },
-  };
-}
-
-/**
- * Changes kept in IndexedDB, for pages that may not use files. Slots are grouped into records.
- * Every flush is one transaction, so whatever happens the disk is as of some flush. The last
- * page to open the database owns it; an earlier one can no longer save.
- */
-export async function databaseStore(name, manifest, onError) {
-  const GROUP = 16, NUMBERS = 1024, KEEP = 2048;
-  const done = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
-  const opening = indexedDB.open(name, 1);
-  opening.onupgradeneeded = () => opening.result.createObjectStore('disk');
-  const db = await done(opening);
-  const owner = crypto.getRandomValues(new Uint32Array(4)).join();
-  const table = (mode, options) => db.transaction('disk', mode, options).objectStore('disk');
-  const first = table('readwrite');
-  const meta = await done(first.get('meta')) ?? { manifest, count: 0 };
-  meta.owner = owner;
-  await done(first.put(meta, 'meta'));
-  let count = meta.count;
-  const numbers = []; // block number of each slot, in records of NUMBERS
-  const slots = new Map();
-  for (let k = 0; k * NUMBERS < count; k++) {
-    numbers.push(await done(table('readonly').get(`n${k}`)));
-    for (let i = 0; i < NUMBERS && k * NUMBERS + i < count; i++) slots.set(numbers[k][i], k * NUMBERS + i);
-  }
-  const groups = new Map(); // contents by group number, least recently used first
-  const dirty = new Set(), dirtyNumbers = new Set(), busy = new Set();
-  const fetchGroup = async (g) => {
-    const b = await done(table('readonly').get(`d${g}`));
-    if (!b) throw new Error('part of it is missing');
-    groups.set(g, b);
-    for (const old of groups.keys()) {
-      if (groups.size <= KEEP) break;
-      if (!dirty.has(old) && old !== g) groups.delete(old);
-    }
-  };
-  if (count % GROUP) await fetchGroup(Math.floor(count / GROUP));
-  let lost = false;
-  let saving = null; // the latest transaction, until it is done
-  const fail = (e) => { if (!lost) { lost = true; onError(e); } };
-  const group = (slot) => {
-    const g = Math.floor(slot / GROUP);
-    const b = groups.get(g);
-    if (!b) throw new Error('the saved disk could not be read');
-    groups.delete(g);
-    groups.set(g, b);
-    return b;
-  };
-  const failed = new Set();
-  const store = {
-    manifest: meta.manifest,
-    onReady: () => {},
-    find: (nr) => slots.get(nr),
-    ready(slot, n) {
-      let ok = true;
-      for (let g = Math.floor(slot / GROUP); g * GROUP < slot + n; g++) {
-        if (groups.has(g) || failed.has(g)) continue;
-        ok = false;
-        if (busy.has(g)) continue;
-        busy.add(g);
-        fetchGroup(g).catch(() => failed.add(g)).finally(() => { busy.delete(g); store.onReady(); });
-      }
-      return ok;
-    },
-    read(slot, out, at) {
-      for (let k = 0; k < out.length;) {
-        const from = (slot % GROUP) * BLOCK + at;
-        const part = group(slot).subarray(from, from + out.length - k);
-        out.set(part, k);
-        k += part.length;
-        slot = (Math.floor(slot / GROUP) + 1) * GROUP;
-        at = 0;
-      }
-    },
-    add(nr, b) {
-      const slot = count++;
-      if (slot % GROUP === 0) {
-        dirty.add(slot / GROUP);
-        groups.set(slot / GROUP, new Uint8Array(GROUP * BLOCK));
-      }
-      if (slot % NUMBERS === 0) numbers.push(new Uint32Array(NUMBERS));
-      const k = Math.floor(slot / NUMBERS);
-      numbers[k][slot % NUMBERS] = nr;
-      dirtyNumbers.add(k);
-      slots.set(nr, slot);
-      store.write(slot, b, 0);
-    },
-    write(slot, b, at) {
-      group(slot).set(b, (slot % GROUP) * BLOCK + at);
-      dirty.add(Math.floor(slot / GROUP));
-    },
-    flush() {
-      if (lost || !dirty.size) return saving;
-      const t = table('readwrite', { durability: 'strict' });
-      // `put` copies at once, so the machine may go on writing.
-      const batch = [...[...dirty].map((g) => [`d${g}`, groups.get(g).slice()]), ...[...dirtyNumbers].map((k) => [`n${k}`, numbers[k].slice()])];
-      const now = { manifest: meta.manifest, count, owner };
-      dirty.clear();
-      dirtyNumbers.clear();
-      t.get('meta').onsuccess = ({ target }) => {
-        if (target.result?.owner !== owner) return fail(new Error('the saved disk was opened in another tab'));
-        for (const [key, value] of batch) t.put(value, key);
-        t.put(now, 'meta');
-      };
-      const mine = saving = new Promise((res) => {
-        t.transaction.oncomplete = res;
-        t.transaction.onabort = () => { fail(t.transaction.error); res(); };
-      }).then(() => { if (saving === mine) saving = null; });
-      return mine;
-    },
-    async close() {
-      await store.flush();
-      db.close();
-    },
-  };
-  return store;
-}
-
 /**
  * Base image in separately compressed chunks, fetched when needed (see scripts/build-site.mjs).
  * @param {{size: number, chunk: number, chunks: Record<number, string>, boot?: number[]}} manifest
  *   names of the chunks by number; those missing are all zeros
+ * @param {{ahead?: number[]}} [options]  chunks to fetch in advance
  * @param {(name: string) => Promise<Uint8Array>} load
  */
-export function chunkedBase(manifest, load, { keep = 1024, onError = () => {} } = {}) {
+export function chunkedBase(manifest, load, { keep = 1024, ahead = [], onError = () => {} } = {}) {
   const { size, chunk, chunks } = manifest;
   const cache = new Map(); // number -> contents, least recently used first
   const failed = new Set();
@@ -331,7 +170,7 @@ export function chunkedBase(manifest, load, { keep = 1024, onError = () => {} } 
       return true;
     },
   };
-  queue.push(...(manifest.boot ?? []));
+  queue.push(...ahead);
   pump();
   return base;
 }

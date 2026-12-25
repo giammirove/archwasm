@@ -7,7 +7,7 @@ SRC=$P/build/arch-dl/archlinux-bootstrap-x86_64.tar.zst OUT=$P/build/arch.ext4
 CONF=$(mktemp -d) NEW=$OUT.new BASE=$(mktemp -d -p "$P/build")
 trap 'chmod -R u+rwX "$BASE"; rm -rf "$CONF" "$BASE" "$NEW"' EXIT
 
-mkdir -p "$CONF"/etc/{pacman.d,systemd/network,systemd/system/multi-user.target.wants} "$CONF/var"
+mkdir -p "$CONF"/etc/{pacman.d,systemd/network,systemd/system/{multi-user,sysinit}.target.wants,systemd/timesyncd.conf.d,profile.d} "$CONF/var"
 echo archwasm > "$CONF/etc/hostname"
 echo LANG=C.UTF-8 > "$CONF/etc/locale.conf"
 echo KEYMAP=us > "$CONF/etc/vconsole.conf"
@@ -34,6 +34,18 @@ LinkLocalAddressing=no
 IPv6AcceptRA=no
 EOF
 ln -s /usr/lib/systemd/system/systemd-networkd.service "$CONF/etc/systemd/system/multi-user.target.wants/"
+# The machine sleeps while its page is closed; the emulator answers NTP with the browser's time.
+printf '[Time]\nNTP=10.0.2.2\nFallbackNTP=\n' > "$CONF/etc/systemd/timesyncd.conf.d/router.conf"
+ln -s /usr/lib/systemd/system/systemd-timesyncd.service "$CONF/etc/systemd/system/sysinit.target.wants/"
+cat > "$CONF/etc/profile.d/terminal-size.sh" <<'EOF'
+# A serial line does not say how large the terminal at its other end is, so ask the terminal.
+if [ -n "${BASH_VERSION:-}" ] && [[ $- == *i* && $(tty) == /dev/ttyS* ]]; then
+    if IFS='[;' read -rs -t 15 -d R -p $'\e7\e[999;999H\e[6n\e8' _ _rows _cols; then
+        stty rows "$_rows" cols "$_cols"
+    fi
+    unset _rows _cols
+fi
+EOF
 echo nameserver 10.0.2.3 > "$CONF/etc/resolv.conf"
 cp "$P/scripts/mirrorlist" "$CONF/etc/pacman.d/mirrorlist"
 
@@ -56,6 +68,7 @@ cp -a "$BASE/root.x86_64/etc/pacman.d/gnupg" "$CONF/etc/pacman.d/gnupg"
 bsdtar -cf "$CONF/conf.tar" --format=pax --uid 0 --gid 0 --uname root --gname root -C "$CONF" \
     etc/hostname etc/locale.conf etc/vconsole.conf etc/localtime etc/fstab etc/machine-id \
     etc/shadow etc/.updated etc/systemd/network etc/systemd/system/multi-user.target.wants/systemd-networkd.service \
+    etc/systemd/system/sysinit.target.wants etc/systemd/timesyncd.conf.d etc/profile.d/terminal-size.sh \
     etc/resolv.conf etc/pacman.d var/.updated
 
 rm -f "$NEW"

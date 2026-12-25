@@ -11,6 +11,9 @@ pub struct Mem {
     pub code_page: Vec<u8>,
     /// Set when translated code was invalidated and region lookups must be flushed.
     pub code_dirty: bool,
+    /// Pages written since `take_dirty` returned them. Writes that hit the TLB are not seen, so
+    /// a page counts as written once it gets a write entry.
+    pub dirty: Vec<bool>,
 }
 
 macro_rules! rw {
@@ -40,7 +43,7 @@ impl Mem {
         let ram = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ram.is_null(), "cannot allocate guest RAM");
         let pages = (size / PAGE) as usize;
-        Mem { ram, size, page_gen: vec![0; pages], code_page: vec![0; pages], code_dirty: false }
+        Mem { ram, size, page_gen: vec![0; pages], code_page: vec![0; pages], code_dirty: false, dirty: vec![false; pages] }
     }
 
     rw!(r8, w8, u8);
@@ -56,12 +59,30 @@ impl Mem {
         }
         for p in pa / PAGE..=(pa + len - 1) / PAGE {
             let p = p as usize;
+            self.dirty[p] = true;
             if self.code_page[p] != 0 {
                 self.code_page[p] = 0;
                 self.code_dirty = true;
                 self.page_gen[p] = self.page_gen[p].wrapping_add(1);
             }
         }
+    }
+
+    /// Collect up to `out.len()` written pages and forget that they were. The caller must drop
+    /// the TLB's write entries before the guest continues.
+    pub fn take_dirty(&mut self, out: &mut [u32]) -> usize {
+        let mut n = 0;
+        for (p, d) in self.dirty.iter_mut().enumerate() {
+            if *d {
+                if n == out.len() {
+                    break;
+                }
+                *d = false;
+                out[n] = p as u32;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Bounds-checked view for device DMA reads.

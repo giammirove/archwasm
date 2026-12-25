@@ -8,7 +8,7 @@ use vm::run::{helpers, BlockCache, Stop};
 #[link(wasm_import_module = "host")]
 extern "C" {
     fn now_ns() -> f64;
-    fn unix_time() -> f64;
+    fn unix_ms() -> f64;
     fn random_u32() -> u32;
     fn console(p: *const u8, n: usize);
     fn log(p: *const u8, n: usize);
@@ -30,8 +30,8 @@ impl Host for JsHost {
     fn now_ns(&mut self) -> u64 {
         unsafe { now_ns() as u64 }
     }
-    fn unix_time(&mut self) -> u64 {
-        unsafe { unix_time() as u64 }
+    fn unix_ms(&mut self) -> u64 {
+        unsafe { unix_ms() as u64 }
     }
     fn random(&mut self) -> u64 {
         unsafe { (random_u32() as u64) << 32 | random_u32() as u64 }
@@ -98,6 +98,8 @@ pub extern "C" fn alloc(n: usize) -> *mut u8 {
 }
 
 /// # Safety
+/// Without a kernel the machine waits for `load_state`.
+///
 /// `kernel` and `cmdline` must come from `alloc` with the given lengths; both are freed.
 #[no_mangle]
 pub unsafe extern "C" fn create(
@@ -117,13 +119,69 @@ pub unsafe extern "C" fn create(
     let (kernel, cmdline): (Box<[u8]>, Box<[u8]>) = (take(kernel, klen), take(cmdline, clen));
     let machine = Machine::new(Box::new(JsHost { sectors: sectors as u64 }));
     let mut cpu = Cpu::new(Mem::new((ram_mb as u64) << 20), Box::new(machine));
-    vm::boot::load(&mut cpu, &kernel, std::str::from_utf8(&cmdline).unwrap()).unwrap();
+    if klen != 0 {
+        vm::boot::load(&mut cpu, &kernel, std::str::from_utf8(&cmdline).unwrap()).unwrap();
+    }
     CPU = &mut *cpu;
     if jit != 0 {
         cpu.compile = Some(|b, count| compile(b.as_ptr(), b.len(), count));
         cpu.discard = Some(|| discard_code());
     }
     Box::into_raw(Box::new(Vm { cpu, cache: BlockCache::new() }))
+}
+
+/// Address of guest RAM.
+///
+/// # Safety
+/// `vm` must come from `create`; the same holds for all functions below.
+#[no_mangle]
+pub unsafe extern "C" fn ram(vm: *mut Vm) -> *mut u8 {
+    (*vm).cpu.mem.ram
+}
+
+/// Write the numbers of up to `n` changed RAM pages to `out`, and count them as unchanged from
+/// now on. Fewer than `n` means that there are no others.
+#[no_mangle]
+pub unsafe extern "C" fn take_dirty(vm: *mut Vm, out: *mut u32, n: usize) -> usize {
+    let c = &mut (*vm).cpu;
+    let n = c.mem.take_dirty(std::slice::from_raw_parts_mut(out, n));
+    if n != 0 {
+        c.tlb.flush_writes();
+    }
+    n
+}
+
+/// Count a page as changed.
+#[no_mangle]
+pub unsafe extern "C" fn mark_dirty(vm: *mut Vm, page: usize) {
+    let vm = &mut *vm;
+    vm.cpu.mem.dirty[page] = true;
+}
+
+static mut SAVED: Vec<u8> = Vec::new();
+
+/// Save everything but RAM. Returns the length; the data is at `saved_state` until the next call.
+#[no_mangle]
+pub unsafe extern "C" fn save_state(vm: *mut Vm) -> usize {
+    SAVED = (*vm).cpu.save();
+    (*(&raw const SAVED)).len()
+}
+#[no_mangle]
+pub unsafe extern "C" fn saved_state() -> *const u8 {
+    (*(&raw const SAVED)).as_ptr()
+}
+
+/// Restore what `save_state` returned; `p` from `alloc(n)` is freed. Returns 0 if it is unusable.
+#[no_mangle]
+pub unsafe extern "C" fn load_state(vm: *mut Vm, p: *mut u8, n: usize) -> u32 {
+    let b = Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n));
+    (*vm).cpu.restore(b.into_vec()) as u32
+}
+
+/// The machine stood still for a while.
+#[no_mangle]
+pub unsafe extern "C" fn resumed(vm: *mut Vm) {
+    (*vm).cpu.bus.resumed();
 }
 
 /// Run for a while. Returns -1 after power-off, 0 if more work is ready immediately, or the

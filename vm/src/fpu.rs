@@ -372,6 +372,9 @@ pub struct Fpu {
     pub valid: u8,
 }
 
+crate::fields!(F80: m se);
+crate::fields!(Fpu: st cw sw top valid);
+
 impl Fpu {
     pub fn reset(&mut self) {
         *self = Fpu { st: [F80::ZERO; 8], cw: 0x37f, sw: 0, top: 0, valid: 0 };

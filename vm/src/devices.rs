@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 /// Services provided by the embedding host (a native process or JavaScript).
 pub trait Host {
     fn now_ns(&mut self) -> u64;
-    fn unix_time(&mut self) -> u64;
+    /// Milliseconds since 1970.
+    fn unix_ms(&mut self) -> u64;
     fn random(&mut self) -> u64;
     fn console(&mut self, bytes: &[u8]);
     fn disk_sectors(&mut self) -> u64;
@@ -82,6 +83,11 @@ impl Pic {
         if a0 { self.imr } else if self.read_isr { self.isr } else { self.irr }
     }
 }
+
+crate::fields!(Pic: irr isr imr base icw read_isr auto_eoi);
+crate::fields!(PitChannel: mode access reload start latch second low armed);
+crate::fields!(Uart: ier lcr mcr scr div rx thr_irq);
+crate::fields!(Machine: pic pit port61 uart out cmos blk nic);
 
 const PIT_HZ: u64 = 1_193_182;
 
@@ -287,7 +293,7 @@ impl Machine {
     }
 
     fn cmos_read(&mut self) -> u8 {
-        let t = self.host.unix_time();
+        let t = self.host.unix_ms() / 1000;
         let days = (t / 86400) as i64;
         // Civil-from-days (Howard Hinnant's algorithm).
         let z = days + 719_468;
@@ -425,8 +431,7 @@ impl Bus for Machine {
 
     fn next_event_ns(&mut self) -> u64 {
         self.flush_console();
-        let net = self.nic.net.as_ref().map_or(u64::MAX, |n| n.deadline());
-        self.timer_deadline().min(net)
+        self.timer_deadline().min(self.nic.deadline())
     }
 
     fn now_ns(&mut self) -> u64 {
@@ -438,8 +443,17 @@ impl Bus for Machine {
     fn input(&mut self, bytes: &[u8]) {
         Machine::input(self, bytes)
     }
+    fn state(&mut self, s: &mut crate::state::Stream) {
+        // Open network connections are not saved; the guest finds them reset.
+        crate::state::Field::io(self, s);
+    }
+    fn resumed(&mut self) {
+        let now = self.host.now_ns();
+        self.nic.replug(now);
+    }
     fn service(&mut self, mem: &mut Mem) {
         let now = self.host.now_ns();
+        self.nic.tick(now);
         if let Some(n) = &mut self.nic.net {
             n.tick(now, &mut *self.host);
         }

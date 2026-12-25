@@ -12,5 +12,6 @@ pub mod net;
 pub mod region;
 pub mod run;
 pub mod sse;
+pub mod state;
 pub mod virtio;
 pub mod wasm;

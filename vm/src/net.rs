@@ -145,7 +145,7 @@ impl Net {
                         self.send_ip(1, dst, &r, 0);
                     }
                     6 if p.len() >= 20 => self.tcp(dst, p, now, host),
-                    17 if p.len() >= 8 => self.udp(dst, ip, p),
+                    17 if p.len() >= 8 => self.udp(dst, ip, p, host),
                     _ => {}
                 }
             }
@@ -189,8 +189,10 @@ impl Net {
         self.frames.push_back(Frame { bytes: f, mss });
     }
 
-    fn udp(&mut self, dst: [u8; 4], ip: &[u8], p: &[u8]) {
-        if be16(p, 2) != 53 {
+    fn udp(&mut self, dst: [u8; 4], ip: &[u8], p: &[u8], host: &mut dyn Host) {
+        let port = be16(p, 2);
+        let time = port == 123 && dst == ROUTER;
+        if port != 53 && !time {
             // Port unreachable, quoting the start of the datagram.
             let mut r = vec![3, 3, 0, 0, 0, 0, 0, 0];
             r.extend(&ip[..ip.len().min(28)]);
@@ -198,7 +200,8 @@ impl Net {
             r[2..4].copy_from_slice(&c.to_be_bytes());
             return self.send_ip(1, dst, &r, 0);
         }
-        let Some(answer) = dns(&p[8..]) else { return };
+        let answer = if time { ntp(&p[8..], host.unix_ms()) } else { dns(&p[8..]) };
+        let Some(answer) = answer else { return };
         let mut r = Vec::with_capacity(8 + answer.len());
         r.extend(&p[2..4]);
         r.extend(&p[0..2]);
@@ -528,6 +531,22 @@ fn open(p: &[u8], seq: u32, head: usize, iss: u32) -> Conn {
     }
 }
 
+/// Tell the browser's time to an NTP client.
+fn ntp(q: &[u8], ms: u64) -> Option<Vec<u8>> {
+    if q.len() < 48 || q[0] & 7 != 3 {
+        return None;
+    }
+    // Seconds since 1900 with a 32-bit fraction.
+    let now = ((ms / 1000 + 2_208_988_800) << 32 | ((ms % 1000) << 32) / 1000).to_be_bytes();
+    let mut r = vec![q[0] & 0x38 | 4, 2, q[2], 0xf6, 0, 0, 0, 0, 0, 0, 0, 64];
+    r.extend([127, 0, 0, 1]);
+    r.extend(now); // when the clock was last set
+    r.extend(&q[40..48]);
+    r.extend(now);
+    r.extend(now);
+    Some(r)
+}
+
 /// Answer an address query with `WEB` and any other forward query with "no such record".
 fn dns(q: &[u8]) -> Option<Vec<u8>> {
     if q.len() < 12 || q[2] & 0xf8 != 0 || be16(q, 4) != 1 {
@@ -630,7 +649,7 @@ mod tests {
     }
     impl Host for Fake {
         fn now_ns(&mut self) -> u64 { 0 }
-        fn unix_time(&mut self) -> u64 { 0 }
+        fn unix_ms(&mut self) -> u64 { 1_500 }
         fn random(&mut self) -> u64 { 0xffff_fff0 } // sequence numbers wrap early
         fn console(&mut self, _: &[u8]) {}
         fn disk_sectors(&mut self) -> u64 { 0 }
@@ -759,6 +778,15 @@ mod tests {
         g.net.frames.clear();
         g.send(443, SYN, &[], b"");
         assert_eq!(g.net.frames[0].bytes[47], RST | ACK);
+    }
+
+    #[test]
+    fn tells_the_time() {
+        let mut q = [0u8; 48];
+        q[0] = 0x23;
+        q[40] = 7;
+        let r = ntp(&q, 1_500).unwrap();
+        assert_eq!((r.len(), r[24], be32(&r, 40), be32(&r, 44)), (48, 7, 2_208_988_801, 1 << 31));
     }
 
     #[test]

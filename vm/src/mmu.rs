@@ -206,6 +206,7 @@ impl Cpu {
             let pfn = (pa / PAGE) as usize;
             // Pages holding translated code stay on the slow path so writes are noticed.
             if acc == RD || self.mem.code_page[pfn] == 0 {
+                self.mem.dirty[pfn] |= acc == WR;
                 let host = self.mem.ram as u64 + (pa & !(PAGE - 1));
                 let page = va & !(PAGE - 1);
                 let slot = (va / PAGE) as usize % TLB_SIZE;
