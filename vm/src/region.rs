@@ -106,6 +106,8 @@ struct Finder<'a> {
     /// Inlined activation started by the call at each site.
     calls: HashMap<Key, u32>,
     code: HashMap<u64, Insn>,
+    /// Physical addresses of blocks that have run.
+    ran: &'a HashSet<u64>,
 }
 
 impl Finder<'_> {
@@ -116,6 +118,22 @@ impl Finder<'_> {
         let i = fetch(self.c, &mut self.pages, va)?;
         self.code.insert(va, i);
         Some(i)
+    }
+
+    /// Whether the block at `va` has ever run, as far as is known.
+    fn has_run(&mut self, va: u64) -> bool {
+        let page = va & !(PAGE - 1);
+        let pa = match self.pages.iter().find(|p| p.0 == page) {
+            Some(p) => p.1,
+            None => {
+                let (user, cr2) = (self.c.user(), self.c.cr2);
+                let pa = self.c.walk(page, crate::mmu::EX, user);
+                self.c.cr2 = cr2;
+                let Ok(pa) = pa else { return false };
+                pa
+            }
+        };
+        self.ran.contains(&(pa | va % PAGE))
     }
 
     /// Current value of the pointer an indirect jump or call reads from a fixed address,
@@ -201,13 +219,16 @@ fn is_plain_jump(i: &Insn) -> bool {
     matches!(i.op, 0xe9 | 0xeb | 0x70..=0x7f | 0x180..=0x18f)
 }
 
-pub fn discover(c: &mut Cpu, entry: u64) -> Option<Region> {
+/// Collect the code reachable from `entry`, leaving out branches that have not been taken so far:
+/// most are error paths, and compact code matters more than anything else in the kernel.
+pub fn discover(c: &mut Cpu, entry: u64, ran: &HashSet<u64>) -> Option<Region> {
     let mut f = Finder {
         c,
         pages: vec![],
         ctxs: vec![Context { parent: 0, depth: 0, ret: 0, entry }],
         calls: HashMap::new(),
         code: HashMap::new(),
+        ran,
     };
     let mut leaders: BTreeMap<Key, ()> = BTreeMap::new();
     let mut seen: HashSet<Key> = HashSet::new();
@@ -226,12 +247,20 @@ pub fn discover(c: &mut Cpu, entry: u64) -> Option<Region> {
             seen.insert(at);
             if let Some(t) = f.term(at, &i) {
                 terms.insert(at, t);
+                let (ta, tb) = match t {
+                    Term::Cond(_, a, b) => (f.has_run(a.1), f.has_run(b.1)),
+                    _ => (true, true),
+                };
                 let mut push = |k: Key| work[f.ctxs[k.0 as usize].depth as usize].push_back(k);
                 match t {
                     Term::Goto(a) | Term::Expect(a) => push(a),
                     Term::Cond(_, a, b) => {
-                        push(b);
-                        push(a);
+                        if tb || !ta {
+                            push(b);
+                        }
+                        if ta || !tb {
+                            push(a);
+                        }
                     }
                     Term::Leave => {}
                 }

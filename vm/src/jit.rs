@@ -296,12 +296,13 @@ fn flag_effect(i: &Insn) -> (u8, u8) {
         // Rotates and variable shifts may leave flags alone; RCL/RCR read CF.
         0xc0 | 0xc1 | 0xd0..=0xd3 => (if matches!(k, 2 | 3) { L_ALL } else { 0 }, 0),
         0x1a4 | 0x1a5 | 0x1ac | 0x1ad => (0, 0),
-        0x1a3 | 0x1ba if i.op == 0x1a3 || k == 4 => (L_REST, L_CF),
+        0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => (L_REST, L_CF),
         0x1bc | 0x1bd | 0x12e | 0x12f => (0, L_ALL),
         0x1b8 if i.rep == REP_F3 => (0, L_ALL),
         0x140..=0x14f | 0x190..=0x19f => (cond(op), 0),
         0xfa..=0xfc => (0, 0),
         0x9d => (0, L_ALL),
+        0x101 if i.rm_is_reg && k == 7 && i.rm & 7 == 0 => (0, 0),
         0x50..=0x5f | 0x63 | 0x68 | 0x6a | 0x86..=0x8d | 0x90..=0x99 | 0xb0..=0xbf | 0xc6 | 0xc7
         | 0xc9 | 0x10d | 0x118..=0x11f | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1c8..=0x1cf => (0, 0),
         0x110..=0x117 | 0x128..=0x12d | 0x150..=0x17f | 0x1c2..=0x1c6 | 0x1d0..=0x1fe => (0, 0),
@@ -529,7 +530,12 @@ impl Emit<'_> {
             Term::Cond(c, x, y) => {
                 let k = self.kind;
                 self.cond(c);
-                self.begin_if(VOID);
+                // Branches out of the region have not been taken before.
+                match (self.r.target(x).is_some(), self.r.target(y).is_some()) {
+                    (true, false) => self.likely(VOID),
+                    (false, true) => self.unlikely(VOID),
+                    _ => self.begin_if(VOID),
+                }
                 self.branch(b, x);
                 self.begin_else();
                 self.kind = k;
@@ -1499,6 +1505,15 @@ impl Emit<'_> {
                 self.rm(i, size);
                 self.rset(i, i.reg, size);
             }
+            0x8c if i.reg & 7 < 6 => {
+                self.c.i32(0);
+                self.c.mem(0x33, self.cpu + offset_of!(Cpu, sel) as u32 + (i.reg as u32 & 7) * 2);
+                self.c.set(A);
+                if !i.rm_is_reg {
+                    self.ea(i);
+                }
+                self.rm_set(i, if i.rm_is_reg { osz } else { 2 }, A);
+            }
             0x8d if !i.rm_is_reg => {
                 self.lea(i);
                 self.zext(osz);
@@ -1990,12 +2005,51 @@ impl Emit<'_> {
         true
     }
 
+    /// Flags of BT and its relatives, with the bit in T.
+    fn bit_flags(&mut self) {
+        if self.live == 0 {
+            return;
+        }
+        // ZF survives; the other flags are architecturally undefined.
+        if self.live & L_REST != 0 {
+            self.cond(4);
+            self.c.op(I64_EXT_U);
+            self.c.i64(6);
+            self.c.op(I64_SHL);
+        } else {
+            self.c.i64(0);
+        }
+        self.c.get(T);
+        self.c.tee(CCA);
+        self.c.op(I64_OR);
+        self.c.set(CCD);
+        self.c.i32((K_FLAGS << 2) as i32);
+        self.c.set(OP);
+        self.set_kind(Kind::Carry);
+    }
+
     fn two_byte(&mut self, i: &Insn) -> bool {
         let op = i.op as u8;
         let osz = i.osz as u32;
         let bsz = if op & 1 == 0 { 1 } else { osz };
         match op {
             0x0d | 0x18..=0x1f => {}
+            0x01 if i.rm_is_reg && i.reg & 7 == 7 && i.rm & 7 == 0 && !self.user => {
+                // SWAPGS
+                let gs = self.cpu + (offset_of!(Cpu, base) + GS * 8) as u32;
+                let other = self.cpu + offset_of!(Cpu, kernel_gs) as u32;
+                let c = &mut self.c;
+                c.i32(0);
+                c.mem(0x29, gs);
+                c.set(A);
+                c.i32(0);
+                c.i32(0);
+                c.mem(0x29, other);
+                c.mem(0x37, gs);
+                c.i32(0);
+                c.get(A);
+                c.mem(0x37, other);
+            }
             0x40..=0x4f => {
                 self.rm(i, osz);
                 self.c.set(A);
@@ -2027,24 +2081,65 @@ impl Emit<'_> {
                 self.c.i64(1);
                 self.c.op(I64_AND);
                 self.c.set(T);
-                if self.live != 0 {
-                    // ZF survives BT; the other flags are architecturally undefined.
-                    if self.live & L_REST != 0 {
-                        self.cond(4);
-                        self.c.op(I64_EXT_U);
-                        self.c.i64(6);
-                        self.c.op(I64_SHL);
-                    } else {
-                        self.c.i64(0);
+                self.bit_flags();
+            }
+            0xa3 | 0xab | 0xb3 | 0xba | 0xbb if op != 0xba || i.reg & 7 > 4 => {
+                let bits = osz as i64 * 8;
+                let what = if op == 0xba { i.reg & 3 } else { op >> 3 & 3 };
+                if i.rm_is_reg {
+                    self.rget(i, i.rm, osz);
+                } else if op == 0xba {
+                    self.ea(i);
+                    self.load(osz);
+                } else {
+                    // A bit number from a register reaches beyond the operand.
+                    if i.addr32 {
+                        return false;
                     }
-                    self.c.get(T);
-                    self.c.tee(CCA);
-                    self.c.op(I64_OR);
-                    self.c.set(CCD);
-                    self.c.i32((K_FLAGS << 2) as i32);
-                    self.c.set(OP);
-                    self.set_kind(Kind::Carry);
+                    self.ea(i);
+                    self.c.get(VA);
+                    self.rget(i, i.reg, osz);
+                    self.sext(osz);
+                    self.c.i64(bits.trailing_zeros() as i64);
+                    self.c.op(I64_SHR_S);
+                    self.c.i64(osz.trailing_zeros() as i64);
+                    self.c.ops(&[I64_SHL, I64_ADD]);
+                    self.c.set(VA);
+                    self.va = self.fresh();
+                    self.load(osz);
                 }
+                self.c.set(A);
+                if op == 0xba {
+                    self.c.i64(i.imm & (bits - 1));
+                } else {
+                    self.rget(i, i.reg, osz);
+                    self.c.i64(bits - 1);
+                    self.c.op(I64_AND);
+                }
+                self.c.set(B);
+                if what != 0 {
+                    self.c.get(A);
+                    self.c.i64(1);
+                    self.c.get(B);
+                    self.c.op(I64_SHL);
+                    match what {
+                        1 => self.c.op(I64_OR),
+                        2 => {
+                            self.c.i64(-1);
+                            self.c.ops(&[I64_XOR, I64_AND]);
+                        }
+                        _ => self.c.op(I64_XOR),
+                    }
+                    self.c.set(U);
+                    self.rm_set(i, osz, U);
+                }
+                self.c.get(A);
+                self.c.get(B);
+                self.c.op(I64_SHR_U);
+                self.c.i64(1);
+                self.c.op(I64_AND);
+                self.c.set(T);
+                self.bit_flags();
             }
             0xa4 | 0xac if self.live == 0 && osz >= 4 => {
                 let bits = osz as i64 * 8;

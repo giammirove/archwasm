@@ -45,7 +45,7 @@ impl Rng {
 
 /// Results that legitimately differ (NaN payloads, undefined flags) and could steer a loop.
 fn inexact(i: &Insn) -> bool {
-    matches!(i.op, 0xd8..=0xdf | 0x1a3 | 0x1ba | 0x12a..=0x12f | 0x151..=0x153 | 0x158..=0x15f
+    matches!(i.op, 0xd8..=0xdf | 0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba | 0x12a..=0x12f | 0x151..=0x153 | 0x158..=0x15f
         | 0x17c | 0x17d | 0x1c2 | 0x1d0 | 0x1e6)
         || i.op >= 0x200
 }
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn selftest(p: *mut u8, n: usize, rounds: u32, looped: u32
             continue;
         }
         c.tlb.flush();
-        let region = vm::region::discover(&mut c, CODE).unwrap();
+        let region = vm::region::discover(&mut c, CODE, &Default::default()).unwrap();
         let out = vm::jit::compile(&region, &*c, true);
         let module = vm::jit::link(&[&out.func]);
         let func = compile(module.as_ptr(), module.len(), 1);
@@ -191,7 +191,7 @@ pub unsafe extern "C" fn selftest(p: *mut u8, n: usize, rounds: u32, looped: u32
             if let [a, b] = &mut result[..] {
                 // Flags that the code overwrites later are not materialised for a fault.
                 let undefined = if faulted { ARITH } else { 0 } | insns.iter().fold(0, |u, i| match i.op {
-                    0x1a3 | 0x1ba => OF | SF | AF | PF | u,
+                    0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => OF | SF | AF | PF | u,
                     _ => u,
                 });
                 a.0 .2 &= !undefined;

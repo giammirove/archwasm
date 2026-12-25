@@ -87,6 +87,8 @@ pub struct BlockCache {
     /// coexist when the same entry has been seen with different code behind it.
     regions: HashMap<RegionKey, Vec<Compiled>, BuildHasherDefault<FastHash>>,
     pending: Vec<Pending>,
+    /// Physical addresses of the blocks that have run in the interpreter.
+    ran: std::collections::HashSet<u64>,
     /// Bytes and modules loaded since the cache was last emptied.
     loaded: (u64, u32),
     pub stats: Stats,
@@ -102,6 +104,7 @@ impl BlockCache {
             slots: (0..CACHE).map(|_| None).collect(),
             regions: HashMap::default(),
             pending: Vec::new(),
+            ran: Default::default(),
             loaded: (0, 0),
             stats: Stats::default(),
             last_status: 0,
@@ -214,6 +217,7 @@ impl Cpu {
                 self.mem.code_page[pfn] = 1;
                 self.tlb.flush_writes();
             }
+            cache.ran.insert(pa);
             *slot = Some(Slot { pa, gen, heat: 0, code });
         }
         let slot = slot.as_mut().unwrap();
@@ -261,7 +265,7 @@ impl Cpu {
             return;
         }
         let t0 = self.bus.now_ns();
-        let Some(r) = crate::region::discover(self, rip) else { return };
+        let Some(r) = crate::region::discover(self, rip, &cache.ran) else { return };
         let mut fresh = false;
         for p in &r.pages {
             let flag = &mut self.mem.code_page[(p.1 / PAGE) as usize];
