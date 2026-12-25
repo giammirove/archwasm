@@ -21,11 +21,13 @@ checking their signatures:
 scripts/build-kernel.sh
 scripts/build-rootfs.sh
 scripts/build-wasm.sh
-node scripts/build-site.mjs     # writes dist/
+node scripts/build-site.mjs     # writes dist/ and dist-local/
 node web/serve.mjs              # http://localhost:8080/
 ```
 
-`node web/browser-test.mjs` tests the result in Chromium. `node web/node.mjs` runs the machine in a
+`dist-local/` needs no server: open its `index.html` in Chromium or Chrome.
+
+`node web/browser-test.mjs` tests `dist/` in Chromium, and `dist-local/` with `--local`. `node web/node.mjs` runs the machine in a
 terminal.
 
 ## Publish on GitHub Pages

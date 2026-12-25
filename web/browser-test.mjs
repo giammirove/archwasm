@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // Boot the page in headless Chromium and run shell commands in the guest.
-// Usage: node web/browser-test.mjs [SCREENSHOT.png]   (needs Node 22+ for WebSocket)
+// Usage: node web/browser-test.mjs [--local] [SCREENSHOT.png]   (needs Node 22+ for WebSocket)
+// --local opens dist-local/ from disk instead of serving dist/.
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const port = 8099;
+const local = process.argv.includes('--local');
+if (local) process.argv.splice(process.argv.indexOf('--local'), 1);
 const profile = mkdtempSync(`${root}build/tmp/chromium-`);
 const server = spawn(process.execPath, [`${root}web/serve.mjs`, String(port), 'arch'], { stdio: 'inherit' });
 const chrome = spawn('chromium', ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
@@ -48,7 +51,7 @@ try {
   };
   await cdp('Runtime.enable');
   const t0 = performance.now();
-  await cdp('Page.navigate', { url: `http://localhost:${port}/arch/` });
+  await cdp('Page.navigate', { url: local ? `file://${root}dist-local/index.html` : `http://localhost:${port}/arch/` });
   await until(/login: *$/, 180000, 'the login prompt');
   console.log(`page load to login prompt: ${((performance.now() - t0) / 1000).toFixed(2)} s`);
   await js(`arch.term.input('root\\n'); 0`);

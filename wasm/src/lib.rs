@@ -17,7 +17,7 @@ extern "C" {
     fn discard_code();
     fn disk_write(off: f64, p: *const u8, n: usize) -> u32;
     fn disk_ready(off: f64, n: f64, write: u32) -> u32;
-    fn disk_flush() -> u32;
+    fn disk_flush(id: u32) -> u32;
     fn http(id: u32, head: *const u8, hlen: usize, body: *const u8, blen: usize) -> u32;
     fn http_abort(id: u32);
 }
@@ -51,8 +51,8 @@ impl Host for JsHost {
     fn disk_ready(&mut self, off: u64, len: u64, write: bool) -> bool {
         unsafe { disk_ready(off as f64, len as f64, write as u32) != 0 }
     }
-    fn disk_flush(&mut self) -> bool {
-        unsafe { disk_flush() != 0 }
+    fn disk_flush(&mut self, id: u32) -> bool {
+        unsafe { disk_flush(id) != 0 }
     }
     fn http(&mut self, id: u32, head: &str, body: &[u8]) -> bool {
         unsafe { http(id, head.as_ptr(), head.len(), body.as_ptr(), body.len()) != 0 }

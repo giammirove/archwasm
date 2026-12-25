@@ -124,7 +124,7 @@ export async function createMachine({ core, kernel, append = '', ramMb, disk, on
     disk_ready: (off, n, write) => disk.ready(off, n, write !== 0) | 0,
     disk_read: (off, p, n) => disk.read(off, bytes(p, n)) | 0,
     disk_write: (off, p, n) => disk.write(off, bytes(p, n)) | 0,
-    disk_flush: () => disk.flush() | 0,
+    disk_flush: (id) => disk.flush(id) | 0,
     http(id, p, n, bp, bn) {
       http.start(id >>> 0, new TextDecoder().decode(bytes(p, n).slice()), bytes(bp, bn).slice());
       return 1;

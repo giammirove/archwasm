@@ -3,11 +3,13 @@
 // base:  size, ready(from, to) -> bool (starts fetching if false), read(off, out) -> bool,
 //        onReady: called when something arrived
 // store: find(block) -> slot or undefined, read(slot, out, at), add(block, data),
-//        write(slot, data, at), flush()
+//        write(slot, data, at), flush() -> a promise if that takes time; optionally ready(slot, count) -> bool and onReady,
+//        as for the base
 
 export const BLOCK = 4096;
 
 export function openDisk(base, store = memoryStore()) {
+  const flushes = new Map(); // by request: whether it has finished
   /** Split [off, off + n) into runs that come from one place, contiguous there. */
   function* runs(off, n) {
     for (let k = 0; k < n;) {
@@ -30,7 +32,10 @@ export function openDisk(base, store = memoryStore()) {
     ready(off, n, write) {
       let ok = true;
       for (const r of runs(off, n)) {
-        if (r.slot !== undefined) continue;
+        if (r.slot !== undefined) {
+          if (store.ready && !store.ready(r.slot, Math.ceil((r.at + r.len) / BLOCK))) ok = false;
+          continue;
+        }
         // Writes of whole blocks do not depend on the old contents.
         if (write && r.at === 0 && r.len % BLOCK === 0) continue;
         if (!base.ready(off + r.k, off + r.k + r.len)) ok = false;
@@ -63,9 +68,18 @@ export function openDisk(base, store = memoryStore()) {
       }
       return true;
     },
-    flush() { store.flush(); return true; },
+    /** Returns whether the flush is done. If not, `onReady` tells when to ask again. */
+    flush(id) {
+      if (!flushes.has(id)) {
+        const promise = store.flush();
+        if (!promise) return true;
+        flushes.set(id, false);
+        promise.then(() => { flushes.set(id, true); disk.onReady(); });
+      }
+      return flushes.get(id) && flushes.delete(id);
+    },
   };
-  base.onReady = () => disk.onReady();
+  base.onReady = store.onReady = () => disk.onReady();
   return disk;
 }
 
@@ -119,6 +133,123 @@ export function fileStore(data, index) {
       fresh = [];
     },
   };
+}
+
+/**
+ * Changes kept in IndexedDB, for pages that may not use files. Slots are grouped into records.
+ * Every flush is one transaction, so whatever happens the disk is as of some flush. The last
+ * page to open the database owns it; an earlier one can no longer save.
+ */
+export async function databaseStore(name, manifest, onError) {
+  const GROUP = 16, NUMBERS = 1024, KEEP = 2048;
+  const done = (q) => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const opening = indexedDB.open(name, 1);
+  opening.onupgradeneeded = () => opening.result.createObjectStore('disk');
+  const db = await done(opening);
+  const owner = crypto.getRandomValues(new Uint32Array(4)).join();
+  const table = (mode, options) => db.transaction('disk', mode, options).objectStore('disk');
+  const first = table('readwrite');
+  const meta = await done(first.get('meta')) ?? { manifest, count: 0 };
+  meta.owner = owner;
+  await done(first.put(meta, 'meta'));
+  let count = meta.count;
+  const numbers = []; // block number of each slot, in records of NUMBERS
+  const slots = new Map();
+  for (let k = 0; k * NUMBERS < count; k++) {
+    numbers.push(await done(table('readonly').get(`n${k}`)));
+    for (let i = 0; i < NUMBERS && k * NUMBERS + i < count; i++) slots.set(numbers[k][i], k * NUMBERS + i);
+  }
+  const groups = new Map(); // contents by group number, least recently used first
+  const dirty = new Set(), dirtyNumbers = new Set(), busy = new Set();
+  const fetchGroup = async (g) => {
+    const b = await done(table('readonly').get(`d${g}`));
+    if (!b) throw new Error('part of it is missing');
+    groups.set(g, b);
+    for (const old of groups.keys()) {
+      if (groups.size <= KEEP) break;
+      if (!dirty.has(old) && old !== g) groups.delete(old);
+    }
+  };
+  if (count % GROUP) await fetchGroup(Math.floor(count / GROUP));
+  let lost = false;
+  let saving = null; // the latest transaction, until it is done
+  const fail = (e) => { if (!lost) { lost = true; onError(e); } };
+  const group = (slot) => {
+    const g = Math.floor(slot / GROUP);
+    const b = groups.get(g);
+    if (!b) throw new Error('the saved disk could not be read');
+    groups.delete(g);
+    groups.set(g, b);
+    return b;
+  };
+  const failed = new Set();
+  const store = {
+    manifest: meta.manifest,
+    onReady: () => {},
+    find: (nr) => slots.get(nr),
+    ready(slot, n) {
+      let ok = true;
+      for (let g = Math.floor(slot / GROUP); g * GROUP < slot + n; g++) {
+        if (groups.has(g) || failed.has(g)) continue;
+        ok = false;
+        if (busy.has(g)) continue;
+        busy.add(g);
+        fetchGroup(g).catch(() => failed.add(g)).finally(() => { busy.delete(g); store.onReady(); });
+      }
+      return ok;
+    },
+    read(slot, out, at) {
+      for (let k = 0; k < out.length;) {
+        const from = (slot % GROUP) * BLOCK + at;
+        const part = group(slot).subarray(from, from + out.length - k);
+        out.set(part, k);
+        k += part.length;
+        slot = (Math.floor(slot / GROUP) + 1) * GROUP;
+        at = 0;
+      }
+    },
+    add(nr, b) {
+      const slot = count++;
+      if (slot % GROUP === 0) {
+        dirty.add(slot / GROUP);
+        groups.set(slot / GROUP, new Uint8Array(GROUP * BLOCK));
+      }
+      if (slot % NUMBERS === 0) numbers.push(new Uint32Array(NUMBERS));
+      const k = Math.floor(slot / NUMBERS);
+      numbers[k][slot % NUMBERS] = nr;
+      dirtyNumbers.add(k);
+      slots.set(nr, slot);
+      store.write(slot, b, 0);
+    },
+    write(slot, b, at) {
+      group(slot).set(b, (slot % GROUP) * BLOCK + at);
+      dirty.add(Math.floor(slot / GROUP));
+    },
+    flush() {
+      if (lost || !dirty.size) return saving;
+      const t = table('readwrite', { durability: 'strict' });
+      // `put` copies at once, so the machine may go on writing.
+      const batch = [...[...dirty].map((g) => [`d${g}`, groups.get(g).slice()]), ...[...dirtyNumbers].map((k) => [`n${k}`, numbers[k].slice()])];
+      const now = { manifest: meta.manifest, count, owner };
+      dirty.clear();
+      dirtyNumbers.clear();
+      t.get('meta').onsuccess = ({ target }) => {
+        if (target.result?.owner !== owner) return fail(new Error('the saved disk was opened in another tab'));
+        for (const [key, value] of batch) t.put(value, key);
+        t.put(now, 'meta');
+      };
+      const mine = saving = new Promise((res) => {
+        t.transaction.oncomplete = res;
+        t.transaction.onabort = () => { fail(t.transaction.error); res(); };
+      }).then(() => { if (saving === mine) saving = null; });
+      return mine;
+    },
+    async close() {
+      await store.flush();
+      db.close();
+    },
+  };
+  return store;
 }
 
 /**

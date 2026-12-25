@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Assemble the static site in dist/: the page, the emulator, the kernel, and the disk image as
 // compressed chunks. Any static web host can serve the result, from any folder.
+// Also writes dist-local/, which works when index.html is opened from disk without a server. A
+// page cannot read files there, so all data is in scripts (as base64, which takes a third more).
 // Usage: node scripts/build-site.mjs [--prune]
 // Chunks are named after their contents. Those of earlier images are kept, because disks saved
 // in browsers still refer to them; --prune deletes them.
@@ -71,6 +73,35 @@ writeFileSync(`${out}disk.json`, JSON.stringify({ size, chunk: CHUNK, boot, chun
 
 const wanted = new Set(Object.values(chunks).map((c) => `${c}.bin`));
 if (process.argv.includes('--prune')) for (const f of readdirSync(`${out}disk`)) if (!wanted.has(f)) rmSync(`${out}disk/${f}`);
+// The version without a server: the worker's modules become one script inside offline.js.
+const local = `${root}dist-local/`;
+rmSync(local, { recursive: true, force: true });
+mkdirSync(`${local}files/disk`, { recursive: true });
+const module = (f) => readFileSync(`${root}web/${f}`, 'utf8').replace(/^import .*;$/gm, '').replace(/^export /gm, '');
+const prelude = `globalThis.offline = {
+  waiting: new Map(),
+  file(name) {
+    return new Promise((res, rej) => { this.waiting.set(name, [res, rej]); postMessage({ need: name }); });
+  },
+  received(name, bytes) {
+    const [res, rej] = this.waiting.get(name);
+    this.waiting.delete(name);
+    bytes ? res(bytes) : rej(new Error(\`\${name} is missing\`));
+  },
+};\n`;
+const program = prelude + ['disk.mjs', 'machine.mjs', 'worker.mjs'].map((f) => `// ${f}\n${module(f)}`).join('\n');
+if (/^\s*(import|export)\b|import\.meta(?!\.url\), options)/m.test(program)) throw new Error('module syntax left in the offline worker');
+const page = readFileSync(`${root}web/index.html`, 'utf8');
+writeFileSync(`${local}index.html`, page.replace('<!-- offline -->', '<script src="offline.js"></script>'));
+writeFileSync(`${local}offline.js`, readFileSync(`${root}web/offline.js`, 'utf8')
+  .replace("'WORKER'", () => JSON.stringify(program.replaceAll('import.meta.url', "''"))));
+for (const f of ['xterm.js', 'xterm.css', 'xterm-LICENSE.txt', 'NOTICE.txt', 'kernel.config']) cpSync(out + f, local + f);
+for (const f of ['core.bin', 'kernel.bin', 'disk.json', ...[...wanted].map((c) => `disk/${c}`)]) {
+  writeFileSync(`${local}files/${f}.js`, `file('${f}','${readFileSync(out + f).toString('base64')}')`);
+}
+const localFiles = readdirSync(local, { recursive: true }).map((f) => statSync(local + f)).filter((f) => f.isFile());
+console.log(`dist-local/: ${localFiles.length} files, ${(localFiles.reduce((s, f) => s + f.size, 0) / 1e6).toFixed(1)} MB`);
+
 const mb = (files) => (files.reduce((s, f) => s + statSync(out + f).size, 0) / 1e6).toFixed(1);
 const files = readdirSync(out, { recursive: true }).filter((f) => statSync(out + f).isFile());
 console.log(`dist/: ${files.length} files, ${mb(files)} MB; core ${mb(['core.bin'])} MB, kernel ${mb(['kernel.bin'])} MB`);

@@ -20,8 +20,9 @@ pub trait Host {
     fn disk_ready(&mut self, _offset: u64, _len: u64, _write: bool) -> bool {
         true
     }
-    /// Make completed writes durable.
-    fn disk_flush(&mut self) -> bool {
+    /// Make completed writes durable. Returns false while that is in progress; the call is then
+    /// repeated with the same `id`.
+    fn disk_flush(&mut self, _id: u32) -> bool {
         true
     }
     /// Start an HTTP request: `head` holds the method, the URL and then `Name: value` headers,

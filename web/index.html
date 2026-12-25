@@ -13,6 +13,7 @@
 <div id="bar"><span id="status">loading…</span><button id="reset">erase saved disk</button></div>
 <div id="term"></div>
 <script src="xterm.js"></script>
+<!-- offline -->
 <script type="module">
   const status = document.getElementById('status');
   const term = new Terminal({ cols: 100, rows: 32, scrollback: 5000 });
@@ -22,7 +23,7 @@
   const query = new URLSearchParams(location.search);
   const save = !query.has('nosave');
   let disk = '', begun = false;
-  const worker = new Worker('worker.mjs', { type: 'module' });
+  const worker = window.offline?.worker() ?? new Worker('worker.mjs', { type: 'module' });
   worker.onmessage = ({ data }) => {
     if (data.output) {
       if (!begun) { begun = true; status.textContent = `running; log in as root, no password. ${disk}`; }

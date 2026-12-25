@@ -165,7 +165,8 @@ impl Virtio {
         todo.extend(std::iter::from_fn(|| self.q[0].pop(mem)));
         for (head, chain) in todo {
             let (off, len) = block_range(&chain, mem);
-            if len != 0 && !host.disk_ready(off, len, mem.r32(chain[0].addr) == 1) {
+            let flush = chain.first().is_some_and(|d| mem.r32(d.addr) == FLUSH);
+            if flush && !host.disk_flush(head as u32) || len != 0 && !host.disk_ready(off, len, mem.r32(chain[0].addr) == 1) {
                 self.waiting.push((head, chain));
                 continue;
             }
@@ -216,6 +217,7 @@ impl Virtio {
 }
 
 const NET_HEADER: usize = 12;
+const FLUSH: u32 = 4;
 
 /// The disk range a request touches; empty unless it reads or writes.
 fn block_range(chain: &[Desc], mem: &Mem) -> (u64, u64) {
@@ -249,12 +251,10 @@ fn block_request(chain: &[Desc], mem: &mut Mem, host: &mut dyn Host) -> u32 {
                 }
                 written += d.len;
             }
+            FLUSH => {}
             _ => ok = false,
         }
         off = off.wrapping_add(n as u64);
-    }
-    if kind == 4 {
-        ok = host.disk_flush();
     }
     mem.w8(tail.addr, if ok { 0 } else { 1 });
     written

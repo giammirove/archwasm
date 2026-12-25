@@ -1,8 +1,12 @@
-// Runs the machine off the main thread.
+// Runs the machine off the main thread. In the version for opening from disk (web/offline.js)
+// `offline` is defined; files then come from the page, and the disk is saved in IndexedDB.
 import { createMachine } from './machine.mjs';
-import { openDisk, chunkedBase, fileStore, memoryStore, gunzip } from './disk.mjs';
+import { openDisk, chunkedBase, databaseStore, fileStore, memoryStore, gunzip } from './disk.mjs';
+
+const offline = globalThis.offline;
 
 const get = async (path, options) => {
+  if (offline) return new Response(await offline.file(path));
   const r = await fetch(new URL(path, import.meta.url), options);
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
   return r;
@@ -16,6 +20,14 @@ const readText = async (dir, name) => (await (await dir.getFileHandle(name)).get
  * since its changes only make sense on top of that. Returns null where saving is impossible.
  */
 async function savedDisk(current) {
+  if (offline) {
+    try {
+      const store = await databaseStore(SAVED, current, (e) => postMessage({ warning: `Changes are no longer saved: ${e?.message ?? e}` }));
+      return { manifest: store.manifest, store, close: store.close };
+    } catch (e) {
+      return { why: `this browser cannot save it (${e.message})` };
+    }
+  }
   let data, index;
   try {
     const top = await navigator.storage.getDirectory();
@@ -61,15 +73,24 @@ async function start({ ramMb, append, save }) {
     how = await machine.run();
   } while (how === 'reboot');
   if (resetting) return;
-  disk.flush();
-  saved.close?.();
+  await saved.store?.flush();
+  await saved.close?.();
   postMessage({ stopped: true });
 }
 
 async function reset() {
   resetting = true;
   machine?.stop();
-  saved?.close?.();
+  await saved?.close?.();
+  if (offline) {
+    await new Promise((res, rej) => {
+      const q = indexedDB.deleteDatabase(SAVED);
+      q.onsuccess = res;
+      q.onerror = () => rej(q.error);
+      q.onblocked = () => rej(new Error('it is open in another tab'));
+    });
+    return postMessage({ reset: true });
+  }
   const top = await navigator.storage.getDirectory();
   await top.removeEntry(SAVED, { recursive: true }).catch((e) => { if (e.name !== 'NotFoundError') throw e; });
   postMessage({ reset: true });
@@ -77,7 +98,8 @@ async function reset() {
 
 const fail = (e) => { if (!resetting) postMessage({ error: `${e}\n${e?.stack ?? ""}` }); };
 onmessage = ({ data }) => {
-  if (data.input) machine ? machine.input(data.input) : early.push(data.input);
+  if (data.file) offline.received(data.file, data.bytes);
+  else if (data.input) machine ? machine.input(data.input) : early.push(data.input);
   else if (data.reset) reset().catch((e) => postMessage({ warning: `Could not erase the disk: ${e.message}` }));
   else start(data).catch(fail);
 };
