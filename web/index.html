@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Arch Linux on WebAssembly</title>
 <link rel="stylesheet" href="xterm.css">
 <style>
@@ -9,17 +9,40 @@
   #bar { display: flex; justify-content: space-between; gap: 1em; color: #bbb; font: 13px monospace; padding: 6px 10px; }
   #bar button { font: inherit; color: inherit; background: none; border: 1px solid #555; cursor: pointer; }
   #term { padding: 0 10px; }
+  #keys { display: none; padding: 6px; gap: 5px; }
+  #keys button { flex: 1; min-width: 0; height: 40px; padding: 0; font: 14px monospace; color: #ddd; background: #222; border: 1px solid #444; border-radius: 5px; touch-action: manipulation; }
+  #keys button.on { background: #06c; }
+  .touch #keys { display: flex; }
+  .touch, .touch body { overflow: hidden; overscroll-behavior: none; }
+  .touch #term { padding: 0 4px; touch-action: none; }
+  .touch #bar { font-size: 11px; }
 </style>
 <div id="bar"><span id="status">loading…</span><button id="reset">erase saved disk</button></div>
 <div id="term"></div>
+<div id="keys"></div>
 <script src="xterm.js"></script>
 <!-- offline -->
 <script type="module">
   const status = document.getElementById('status');
-  const term = new Terminal({ cols: 100, rows: 32, scrollback: 5000 });
+  // On phones, fit the width and leave the lower part of the screen to the keyboard. The guest
+  // learns the size when it opens the terminal, so it stays fixed after that.
+  const touch = matchMedia('(pointer: coarse)').matches;
+  document.documentElement.classList.toggle('touch', touch);
+  const size = { cols: 100, rows: 32 };
+  if (touch) {
+    const probe = document.createElement('span');
+    probe.style.cssText = 'position: absolute; font: 11px monospace; white-space: pre';
+    probe.textContent = 'x'.repeat(100);
+    document.body.append(probe);
+    const box = probe.getBoundingClientRect();
+    probe.remove();
+    size.cols = Math.max(40, Math.floor((innerWidth - 24) / (box.width / 100)));
+    size.rows = Math.max(12, Math.floor(innerHeight * 0.45 / (box.height * 1.1)));
+  }
+  const term = new Terminal({ ...size, scrollback: 5000, ...(touch && { fontSize: 11, fontFamily: 'monospace' }) });
   term.open(document.getElementById('term'));
   term.focus();
-  // ?nosave starts from the original image and forgets all changes; ?append= adds kernel options.
+  // ?ram= sets the memory in MB; ?nosave starts from the original image and forgets all changes; ?append= adds kernel options.
   const query = new URLSearchParams(location.search);
   const save = !query.has('nosave');
   let disk = '', begun = false;
@@ -41,7 +64,66 @@
   };
   window.arch = { term, worker }; // for scripts/tests
   const enc = new TextEncoder();
-  term.onData((s) => worker.postMessage({ input: enc.encode(s) }));
+  const send = (s) => worker.postMessage({ input: enc.encode(s) });
+  let ctrl = null; // the Ctrl button while it waits for a letter
+  const release = () => { ctrl?.classList.remove('on'); ctrl = null; };
+  term.onData((s) => {
+    if (ctrl && s.length === 1) s = String.fromCharCode(s.toUpperCase().charCodeAt(0) & 31);
+    release();
+    send(s);
+  });
+  const arrow = (c) => () => (term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + c;
+  if (touch) {
+    // Swipes scroll the terminal: its history, or full-screen programs through arrow keys.
+    const box = document.getElementById('term');
+    let y = 0, speed = 0, time = 0, rest = 0, glide = 0;
+    const move = (pixels) => {
+      rest += pixels / (term.element.querySelector('.xterm-screen').offsetHeight / term.rows);
+      const lines = Math.trunc(rest);
+      rest -= lines;
+      if (!lines) return;
+      if (term.buffer.active.type === 'alternate') send(arrow(lines > 0 ? 'B' : 'A')().repeat(Math.abs(lines)));
+      else term.scrollLines(lines);
+    };
+    const on = (type, f) => box.addEventListener(type, f, { capture: true, passive: false });
+    on('touchstart', (e) => {
+      cancelAnimationFrame(glide);
+      [y, time, speed, rest] = [e.touches[0].clientY, e.timeStamp, 0, 0];
+    });
+    on('touchmove', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const now = e.touches[0].clientY;
+      speed = 0.6 * speed + 0.4 * (y - now) / Math.max(1, e.timeStamp - time);
+      move(y - now);
+      [y, time] = [now, e.timeStamp];
+    });
+    on('touchend', (e) => {
+      if (e.timeStamp - time > 80 || term.buffer.active.type === 'alternate') return;
+      let last = performance.now();
+      const step = (t) => {
+        move(speed * (t - last));
+        speed *= 0.996 ** (t - last);
+        last = t;
+        if (Math.abs(speed) > 0.03) glide = requestAnimationFrame(step);
+      };
+      glide = requestAnimationFrame(step);
+    });
+  }
+  const keys = { Esc: '\x1b', Tab: '\t', Ctrl: null, '^C': '\x03', '←': arrow('D'), '↑': arrow('A'), '↓': arrow('B'), '→': arrow('C') };
+  for (const [name, key] of Object.entries(keys)) {
+    const b = document.createElement('button');
+    b.textContent = name;
+    b.onpointerdown = (e) => e.preventDefault(); // keep the keyboard open
+    b.onclick = () => {
+      const armed = ctrl;
+      release();
+      if (key) send(typeof key === 'string' ? key : key());
+      else if (!armed) { ctrl = b; b.classList.add('on'); }
+      term.focus();
+    };
+    document.getElementById('keys').append(b);
+  }
   if (save) navigator.storage?.persist?.(); // ask the browser not to evict the disk
-  worker.postMessage({ ramMb: 512, append: query.get('append') ?? '', save });
+  worker.postMessage({ ramMb: +query.get('ram') || (touch ? 256 : 512), append: query.get('append') ?? '', save });
 </script>
