@@ -1,0 +1,8 @@
+# Mirrors that allow downloads from web pages (they send "Access-Control-Allow-Origin: *").
+# Others cannot be reached from the browser. The page upgrades http:// to https://, and pacman
+# verifies package signatures.
+Server = http://mirror.lcarilla.de/archlinux/$repo/os/$arch
+Server = http://archlinux.mailtunnel.eu/$repo/os/$arch
+Server = http://mirror.tux.si/arch/$repo/os/$arch
+Server = http://mirror.franscorack.com/archlinux/$repo/os/$arch
+Server = http://repo.c48.uk/arch/$repo/os/$arch

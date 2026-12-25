@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Arch Linux on WebAssembly</title>
+<link rel="stylesheet" href="xterm.css">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #bar { display: flex; justify-content: space-between; gap: 1em; color: #bbb; font: 13px monospace; padding: 6px 10px; }
+  #bar button { font: inherit; color: inherit; background: none; border: 1px solid #555; cursor: pointer; }
+  #term { padding: 0 10px; }
+</style>
+<div id="bar"><span id="status">loading…</span><button id="reset">erase saved disk</button></div>
+<div id="term"></div>
+<script src="xterm.js"></script>
+<script type="module">
+  const status = document.getElementById('status');
+  const term = new Terminal({ cols: 100, rows: 32, scrollback: 5000 });
+  term.open(document.getElementById('term'));
+  term.focus();
+  // ?nosave starts from the original image and forgets all changes; ?append= adds kernel options.
+  const query = new URLSearchParams(location.search);
+  const save = !query.has('nosave');
+  let disk = '', begun = false;
+  const worker = new Worker('worker.mjs', { type: 'module' });
+  worker.onmessage = ({ data }) => {
+    if (data.output) {
+      if (!begun) { begun = true; status.textContent = `running; log in as root, no password. ${disk}`; }
+      term.write(data.output);
+    }
+    if ('saving' in data) disk = data.saving ? `Changes are lost on reload: ${data.saving}.` : 'Changes are saved in this browser.';
+    if (data.stopped) status.textContent = 'powered off; reload the page to start again';
+    if (data.reset) location.reload();
+    if (data.warning || data.error) status.textContent = data.warning ?? data.error;
+  };
+  worker.onerror = (e) => { status.textContent = `worker failed: ${e.message}`; };
+  document.getElementById('reset').onclick = () => {
+    if (confirm('Erase all changes to this machine and start again from the original image?')) worker.postMessage({ reset: true });
+    term.focus();
+  };
+  window.arch = { term, worker }; // for scripts/tests
+  const enc = new TextEncoder();
+  term.onData((s) => worker.postMessage({ input: enc.encode(s) }));
+  if (save) navigator.storage?.persist?.(); // ask the browser not to evict the disk
+  worker.postMessage({ ramMb: 512, append: query.get('append') ?? '', save });
+</script>

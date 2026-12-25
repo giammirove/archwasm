@@ -1,0 +1,375 @@
+//! Four-level paging with a software TLB that compiled wasm code probes inline.
+//!
+//! An access hits when `tag == (va + size - 1) & !0xfff` for the slot indexed by `va`, so
+//! page-crossing accesses always miss. The host address is then `va + addend`.
+
+use crate::cpu::{Cpu, Exc, Res, PF_VEC};
+use crate::jit::JumpEnt;
+use crate::mem::PAGE;
+
+pub const TLB_BITS: u32 = 10;
+pub const TLB_SIZE: usize = 1 << TLB_BITS;
+pub const ITLB_SIZE: usize = 256;
+const BAD: u64 = !0;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct TlbEnt {
+    pub tag: u64,
+    pub addend: u64,
+}
+
+pub const RD: usize = 0;
+pub const WR: usize = 1;
+pub const EX: usize = 2;
+
+/// Set of virtual pages, by page number modulo its size. Large enough that the kernel's
+/// thousand-odd code pages rarely collide with its data pages.
+#[repr(C)]
+pub struct PageSet {
+    bits: [u64; 1024],
+    empty: bool,
+}
+impl PageSet {
+    pub const NEW: PageSet = PageSet { bits: [0; 1024], empty: true };
+    pub fn insert(&mut self, va: u64) {
+        let n = (va / PAGE) as usize % (1024 * 64);
+        self.bits[n / 64] |= 1 << (n % 64);
+        self.empty = false;
+    }
+    fn may_have(&self, va: u64) -> bool {
+        let n = (va / PAGE) as usize % (1024 * 64);
+        self.bits[n / 64] >> (n % 64) & 1 != 0
+    }
+}
+
+#[repr(C)]
+pub struct Tlb {
+    /// `[supervisor, user][read, write][slot]`
+    pub data: [[[TlbEnt; TLB_SIZE]; 2]; 2],
+    /// Virtual page to physical page, for instruction fetch.
+    pub code: [[TlbEnt; ITLB_SIZE]; 2],
+    /// Virtual ranges that have been mapped by large pages, as `lo..hi`.
+    large: [(u64, u64); LARGE_RANGES],
+    /// Which supervisor entries (reads, writes, code) are global: they survive CR3 writes.
+    global: [[u64; TLB_SIZE / 64]; 3],
+    /// Whether the last page walk ended at a global page.
+    walked_global: bool,
+}
+
+const LARGE_RANGES: usize = 4;
+const NO_RANGE: (u64, u64) = (BAD, 0);
+
+const EMPTY: TlbEnt = TlbEnt { tag: BAD, addend: 0 };
+
+impl Tlb {
+    pub const fn new() -> Self {
+        Tlb {
+            data: [[[EMPTY; TLB_SIZE]; 2]; 2],
+            code: [[EMPTY; ITLB_SIZE]; 2],
+            large: [NO_RANGE; LARGE_RANGES],
+            global: [[0; TLB_SIZE / 64]; 3],
+            walked_global: false,
+        }
+    }
+    pub fn flush(&mut self) {
+        self.data = [[[EMPTY; TLB_SIZE]; 2]; 2];
+        self.code = [[EMPTY; ITLB_SIZE]; 2];
+        self.large = [NO_RANGE; LARGE_RANGES];
+        self.global = [[0; TLB_SIZE / 64]; 3];
+    }
+    /// Flush everything but global pages, as a CR3 write does.
+    pub fn flush_address_space(&mut self) {
+        self.data[1] = [[EMPTY; TLB_SIZE]; 2];
+        self.code[1] = [EMPTY; ITLB_SIZE];
+        let keep = |set: &[u64; TLB_SIZE / 64], k: usize| set[k / 64] >> (k % 64) & 1 != 0;
+        for acc in [RD, WR] {
+            for (k, e) in self.data[0][acc].iter_mut().enumerate() {
+                if !keep(&self.global[acc], k) {
+                    *e = EMPTY;
+                }
+            }
+        }
+        for (k, e) in self.code[0].iter_mut().enumerate() {
+            if !keep(&self.global[EX], k) {
+                *e = EMPTY;
+            }
+        }
+    }
+    fn set_global(&mut self, acc: usize, slot: usize) {
+        let w = &mut self.global[acc][slot / 64];
+        *w = *w & !(1 << (slot % 64)) | (self.walked_global as u64) << (slot % 64);
+    }
+    /// Remember a large mapping. Nearby ones share a range; distant ones must not, since
+    /// invalidating any page between them would then flush everything.
+    fn add_large(&mut self, lo: u64, hi: u64) {
+        const NEAR: u64 = 1 << 32;
+        let near = |r: &(u64, u64)| lo <= r.1.saturating_add(NEAR) && r.0 <= hi.saturating_add(NEAR);
+        let k = (0..LARGE_RANGES)
+            .find(|&k| self.large[k] != NO_RANGE && near(&self.large[k]))
+            .or_else(|| self.large.iter().position(|r| *r == NO_RANGE))
+            .unwrap_or(LARGE_RANGES - 1);
+        let r = &mut self.large[k];
+        *r = (r.0.min(lo), r.1.max(hi));
+    }
+    pub fn flush_writes(&mut self) {
+        self.data[0][WR] = [EMPTY; TLB_SIZE];
+        self.data[1][WR] = [EMPTY; TLB_SIZE];
+    }
+    /// Invalidate one page. Returns true if it may be part of a large page, in which case
+    /// everything has been flushed.
+    pub fn flush_page(&mut self, va: u64) -> bool {
+        if self.large.iter().any(|r| va >= r.0 && va < r.1) {
+            self.flush();
+            return true;
+        }
+        let vpn = (va / PAGE) as usize;
+        for m in 0..2 {
+            self.data[m][RD][vpn % TLB_SIZE] = EMPTY;
+            self.data[m][WR][vpn % TLB_SIZE] = EMPTY;
+            self.code[m][vpn % ITLB_SIZE] = EMPTY;
+        }
+        false
+    }
+}
+
+const P: u64 = 1;
+const RW: u64 = 2;
+const US: u64 = 4;
+const A: u64 = 0x20;
+const D: u64 = 0x40;
+const PS: u64 = 0x80;
+const G: u64 = 0x100;
+const NX: u64 = 1 << 63;
+const ADDR: u64 = 0x000f_ffff_ffff_f000;
+
+impl Cpu {
+    fn page_fault(&mut self, va: u64, acc: usize, user: bool, present: bool) -> Exc {
+        self.cr2 = va;
+        let err = present as u32
+            | ((acc == WR) as u32) << 1
+            | (user as u32) << 2
+            | ((acc == EX) as u32) << 4;
+        Exc { vec: PF_VEC, err: Some(err) }
+    }
+
+    /// Walk the page tables, updating accessed/dirty bits. Returns the physical address.
+    pub fn walk(&mut self, va: u64, acc: usize, user: bool) -> Res<u64> {
+        if (va as i64) << 16 >> 16 != va as i64 {
+            return Err(Exc::gp(0));
+        }
+        let mut table = self.cr3 & ADDR;
+        let mut perms = RW | US;
+        let mut nx = 0;
+        let mut level = 3;
+        loop {
+            let slot = table + (va >> (12 + 9 * level) & 511) * 8;
+            let e = self.mem.r64(slot);
+            if e & P == 0 || slot >= self.mem.size {
+                return Err(self.page_fault(va, acc, user, false));
+            }
+            perms &= e;
+            nx |= e & NX;
+            if level > 0 && (e & PS == 0 || level == 3) {
+                if e & A == 0 {
+                    self.mem.w64(slot, e | A);
+                }
+                table = e & ADDR;
+                level -= 1;
+                continue;
+            }
+            let denied = (user && perms & US == 0)
+                || (acc == WR && perms & RW == 0 && (user || self.cr0 & 1 << 16 != 0))
+                || (acc == EX && nx != 0);
+            if denied {
+                return Err(self.page_fault(va, acc, user, true));
+            }
+            let want = e | A | if acc == WR { D } else { 0 };
+            if want != e {
+                self.mem.w64(slot, want);
+            }
+            let span = PAGE << (9 * level);
+            if level > 0 {
+                let lo = va & !(span - 1);
+                self.tlb.add_large(lo, lo.saturating_add(span));
+            }
+            self.tlb.walked_global = e & G != 0 && self.cr4 & 1 << 7 != 0;
+            return Ok((e & ADDR & !(span - 1)) | (va & (span - 1)));
+        }
+    }
+
+    /// Translate a data access that stays inside one page, filling the TLB for RAM.
+    pub fn translate(&mut self, va: u64, acc: usize) -> Res<u64> {
+        let user = self.user();
+        let pa = self.walk(va, acc, user)?;
+        if pa < self.mem.size {
+            let pfn = (pa / PAGE) as usize;
+            // Pages holding translated code stay on the slow path so writes are noticed.
+            if acc == RD || self.mem.code_page[pfn] == 0 {
+                let host = self.mem.ram as u64 + (pa & !(PAGE - 1));
+                let page = va & !(PAGE - 1);
+                let slot = (va / PAGE) as usize % TLB_SIZE;
+                self.tlb.data[user as usize][acc][slot] =
+                    TlbEnt { tag: page, addend: host.wrapping_sub(page) };
+                if !user {
+                    self.tlb.set_global(acc, slot);
+                }
+            }
+        }
+        Ok(pa)
+    }
+
+    #[inline(always)]
+    pub fn tlb_hit(&self, va: u64, size: u64, acc: usize) -> Option<*mut u8> {
+        let e = &self.tlb.data[self.user() as usize][acc][(va / PAGE) as usize % TLB_SIZE];
+        (e.tag == va.wrapping_add(size - 1) & !(PAGE - 1))
+            .then(|| va.wrapping_add(e.addend) as *mut u8)
+    }
+
+    #[inline(always)]
+    pub fn ld(&mut self, va: u64, size: u32) -> Res<u64> {
+        if let Some(p) = self.tlb_hit(va, size as u64, RD) {
+            return Ok(unsafe {
+                match size {
+                    1 => *p as u64,
+                    2 => (p as *const u16).read_unaligned() as u64,
+                    4 => (p as *const u32).read_unaligned() as u64,
+                    _ => (p as *const u64).read_unaligned(),
+                }
+            });
+        }
+        self.ld_slow(va, size)
+    }
+
+    #[inline(always)]
+    pub fn st(&mut self, va: u64, size: u32, v: u64) -> Res<()> {
+        if let Some(p) = self.tlb_hit(va, size as u64, WR) {
+            unsafe {
+                match size {
+                    1 => *p = v as u8,
+                    2 => (p as *mut u16).write_unaligned(v as u16),
+                    4 => (p as *mut u32).write_unaligned(v as u32),
+                    _ => (p as *mut u64).write_unaligned(v),
+                }
+            }
+            return Ok(());
+        }
+        self.st_slow(va, size, v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn ld_slow(&mut self, va: u64, size: u32) -> Res<u64> {
+        let room = PAGE - va % PAGE;
+        if room < size as u64 {
+            let first = room as u32;
+            let pa = self.translate(va, RD)?;
+            let pb = self.translate(va.wrapping_add(room), RD)?;
+            let lo = self.phys_read(pa, first);
+            let hi = self.phys_read(pb, size - first);
+            return Ok(lo | hi << (first * 8));
+        }
+        let pa = self.translate(va, RD)?;
+        Ok(self.phys_read(pa, size))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn st_slow(&mut self, va: u64, size: u32, v: u64) -> Res<()> {
+        let room = PAGE - va % PAGE;
+        if room < size as u64 {
+            let first = room as u32;
+            // Both pages must be writable before either is modified.
+            let pa = self.translate(va, WR)?;
+            let pb = self.translate(va.wrapping_add(room), WR)?;
+            self.phys_write(pa, first, v);
+            self.phys_write(pb, size - first, v >> (first * 8));
+            return Ok(());
+        }
+        let pa = self.translate(va, WR)?;
+        self.phys_write(pa, size, v);
+        Ok(())
+    }
+
+    fn phys_read(&mut self, pa: u64, size: u32) -> u64 {
+        if pa >= self.mem.size {
+            return self.mmio_read(pa, size);
+        }
+        let mut v = 0;
+        for i in (0..size as u64).rev() {
+            v = v << 8 | self.mem.r8(pa + i) as u64;
+        }
+        v
+    }
+
+    fn phys_write(&mut self, pa: u64, size: u32, v: u64) {
+        if pa >= self.mem.size {
+            self.mmio_write(pa, size, v);
+        } else {
+            for i in 0..size as u64 {
+                self.mem.w8(pa + i, (v >> (i * 8)) as u8);
+            }
+        }
+        if self.mem.code_dirty {
+            self.mem.code_dirty = false;
+            crate::run::helpers::event(10);
+            self.flush_regions(true, true);
+        }
+    }
+
+    /// Forget which compiled regions correspond to which RIPs; they are revalidated on reuse.
+    pub fn flush_regions(&mut self, kernel: bool, user: bool) {
+        for (k, flush) in [kernel, user].into_iter().enumerate() {
+            if flush && !self.jc_pages[k].empty {
+                crate::run::helpers::event(11 + k);
+                self.jc.half(k == 1).fill(JumpEnt::EMPTY);
+                self.jc_pages[k] = PageSet::NEW;
+            }
+        }
+    }
+
+    /// INVLPG. Jump cache entries only go if they may have code in the page.
+    pub fn invalidate_page(&mut self, va: u64) {
+        if self.tlb.flush_page(va) {
+            return self.flush_regions(true, true);
+        }
+        self.flush_regions(self.jc_pages[0].may_have(va), self.jc_pages[1].may_have(va));
+    }
+
+    pub fn ld128(&mut self, va: u64) -> Res<u128> {
+        if let Some(p) = self.tlb_hit(va, 16, RD) {
+            return Ok(unsafe { (p as *const u128).read_unaligned() });
+        }
+        let lo = self.ld(va, 8)?;
+        Ok(lo as u128 | (self.ld(va.wrapping_add(8), 8)? as u128) << 64)
+    }
+
+    pub fn st128(&mut self, va: u64, v: u128) -> Res<()> {
+        if let Some(p) = self.tlb_hit(va, 16, WR) {
+            unsafe { (p as *mut u128).write_unaligned(v) };
+            return Ok(());
+        }
+        // Fault on either half before writing anything.
+        self.translate(va.wrapping_add(15), WR)?;
+        self.st(va, 8, v as u64)?;
+        self.st(va.wrapping_add(8), 8, (v >> 64) as u64)
+    }
+
+    /// Physical address of the instruction at `va`.
+    #[inline(always)]
+    pub fn fetch_pa(&mut self, va: u64) -> Res<u64> {
+        let user = self.user();
+        let slot = (va / PAGE) as usize % ITLB_SIZE;
+        let e = self.tlb.code[user as usize][slot];
+        if e.tag == va & !(PAGE - 1) {
+            return Ok(e.addend | va % PAGE);
+        }
+        let pa = self.walk(va, EX, user)?;
+        self.tlb.code[user as usize][slot] =
+            TlbEnt { tag: va & !(PAGE - 1), addend: pa & !(PAGE - 1) };
+        if !user {
+            self.tlb.set_global(EX, slot);
+        }
+        Ok(pa)
+    }
+}

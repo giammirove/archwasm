@@ -1,0 +1,10 @@
+{
+  "sha256": "head -c 200000000 /dev/zero | sha256sum",
+  "awk-float": "awk 'BEGIN{for(i=0;i<3000000;i++)s+=sqrt(i); printf \"%.6f\\n\", s}'",
+  "seq-sort": "seq 1 300000 | sort -r | md5sum",
+  "bash-loop": "for((i=0;i<200000;i++)); do ((s+=i*i%7)); done; echo $s",
+  "gzip": "seq 1 1000000 | gzip -6 | gzip -d | md5sum",
+  "xz": "seq 1 200000 | xz -3 | md5sum",
+  "fork": "for i in {1..200}; do /bin/true; done",
+  "grep": "seq 1 2000000 | grep -c '7.*3$'"
+}

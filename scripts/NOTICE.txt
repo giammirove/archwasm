@@ -1,0 +1,8 @@
+This site distributes unmodified free software in binary form:
+
+- Linux 7.4 (GPL-2.0). Source: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz
+  Configuration: kernel.config next to this file.
+- Arch Linux packages from the 2026.12.01 bootstrap image, each under its own licence
+  (/usr/share/licenses in the image). Sources: https://gitlab.archlinux.org/archlinux/packaging
+  and https://archive.archlinux.org/
+- xterm.js 6.0.0 (MIT): see xterm-LICENSE.txt.

@@ -1,0 +1,42 @@
+# Deploys a built site to GitHub Pages. The site is too large and too slow to build for this to
+# happen here: scripts/publish.sh attaches it to a release, and this unpacks and deploys it.
+name: Deploy site
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to deploy (empty for the latest)
+        default: ""
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Fetch the site from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          gh release download ${TAG:+"$TAG"} --repo "$GITHUB_REPOSITORY" --pattern site.tar
+          mkdir site
+          tar -xf site.tar -C site
+          test -f site/index.html -a -f site/disk.json
+          du -sh site
+          test "$(du -sm site | cut -f1)" -lt 1000
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5
