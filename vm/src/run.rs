@@ -87,8 +87,7 @@ pub struct BlockCache {
     /// coexist when the same entry has been seen with different code behind it.
     regions: HashMap<RegionKey, Vec<Compiled>, BuildHasherDefault<FastHash>>,
     pending: Vec<Pending>,
-    /// Physical addresses of the blocks that have run in the interpreter.
-    ran: std::collections::HashSet<u64>,
+    history: crate::region::History,
     /// Bytes and modules loaded since the cache was last emptied.
     loaded: (u64, u32),
     pub stats: Stats,
@@ -104,7 +103,7 @@ impl BlockCache {
             slots: (0..CACHE).map(|_| None).collect(),
             regions: HashMap::default(),
             pending: Vec::new(),
-            ran: Default::default(),
+            history: Default::default(),
             loaded: (0, 0),
             stats: Stats::default(),
             last_status: 0,
@@ -217,7 +216,7 @@ impl Cpu {
                 self.mem.code_page[pfn] = 1;
                 self.tlb.flush_writes();
             }
-            cache.ran.insert(pa);
+            cache.history.ran.insert(pa);
             *slot = Some(Slot { pa, gen, heat: 0, code });
         }
         let slot = slot.as_mut().unwrap();
@@ -239,12 +238,21 @@ impl Cpu {
             }
             return;
         }
+        let mut start = 0;
         for i in code.iter() {
-            let start = self.rip;
+            start = self.rip;
             self.rip = start.wrapping_add(i.len as u64);
             if let Err(e) = self.exec(i) {
                 self.rip = start;
                 return self.raise(e);
+            }
+        }
+        if matches!(code.last(), Some(i) if i.op == 0xff && i.reg & 7 == 4) {
+            let seen = cache.history.jumps.entry(pa & !(PAGE - 1) | start % PAGE).or_default();
+            if let Some(s) = seen.iter_mut().find(|s| s.0 == self.rip) {
+                s.1 += 1;
+            } else if seen.len() < 4 * crate::region::WAYS {
+                seen.push((self.rip, 1));
             }
         }
     }
@@ -265,7 +273,7 @@ impl Cpu {
             return;
         }
         let t0 = self.bus.now_ns();
-        let Some(r) = crate::region::discover(self, rip, &cache.ran) else { return };
+        let Some(r) = crate::region::discover(self, rip, &cache.history) else { return };
         let mut fresh = false;
         for p in &r.pages {
             let flag = &mut self.mem.code_page[(p.1 / PAGE) as usize];

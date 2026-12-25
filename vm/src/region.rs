@@ -13,6 +13,18 @@ const MAX_BLOCKS: usize = 140;
 /// of all the merged functions, and V8 takes far longer to optimise the larger bodies.
 const MAX_INLINE_DEPTH: u32 = 0;
 
+/// Destinations of an indirect jump that can stay in the region.
+pub const WAYS: usize = 16;
+
+/// What the interpreter has seen of the code, by physical address.
+#[derive(Default)]
+pub struct History {
+    /// Blocks that have run.
+    pub ran: HashSet<u64>,
+    /// Where indirect jumps went, and how often.
+    pub jumps: HashMap<u64, Vec<(u64, u32)>>,
+}
+
 /// A code address within one inlined activation. Context 0 is the region's own function.
 pub type Key = (u32, u64);
 
@@ -24,6 +36,8 @@ pub enum Term {
     Cond(u8, Key, Key),
     /// The final instruction computes the next address; if it is this one, stay in the region.
     Expect(Key),
+    /// The same with several candidates, most frequent first; unused places are 0.
+    Switch(u32, [u64; WAYS]),
     /// Control leaves through the final instruction.
     Leave,
 }
@@ -58,12 +72,13 @@ pub struct Region {
 
 impl Block {
     pub fn succs(&self) -> impl Iterator<Item = Key> {
-        let (a, b) = match self.term {
-            Term::Goto(a) | Term::Expect(a) => (Some(a), None),
-            Term::Cond(_, a, b) => (Some(a), Some(b)),
-            Term::Leave => (None, None),
-        };
-        a.into_iter().chain(b)
+        match self.term {
+            Term::Goto(a) | Term::Expect(a) => vec![a],
+            Term::Cond(_, a, b) => vec![a, b],
+            Term::Switch(ctx, to) => to.iter().filter(|t| **t != 0).map(|t| (ctx, *t)).collect(),
+            Term::Leave => vec![],
+        }
+        .into_iter()
     }
 }
 
@@ -106,8 +121,7 @@ struct Finder<'a> {
     /// Inlined activation started by the call at each site.
     calls: HashMap<Key, u32>,
     code: HashMap<u64, Insn>,
-    /// Physical addresses of blocks that have run.
-    ran: &'a HashSet<u64>,
+    history: &'a History,
 }
 
 impl Finder<'_> {
@@ -120,8 +134,7 @@ impl Finder<'_> {
         Some(i)
     }
 
-    /// Whether the block at `va` has ever run, as far as is known.
-    fn has_run(&mut self, va: u64) -> bool {
+    fn phys(&mut self, va: u64) -> Option<u64> {
         let page = va & !(PAGE - 1);
         let pa = match self.pages.iter().find(|p| p.0 == page) {
             Some(p) => p.1,
@@ -129,11 +142,23 @@ impl Finder<'_> {
                 let (user, cr2) = (self.c.user(), self.c.cr2);
                 let pa = self.c.walk(page, crate::mmu::EX, user);
                 self.c.cr2 = cr2;
-                let Ok(pa) = pa else { return false };
-                pa
+                pa.ok()?
             }
         };
-        self.ran.contains(&(pa | va % PAGE))
+        Some(pa | va % PAGE)
+    }
+    /// Whether the block at `va` has ever run, as far as is known.
+    fn has_run(&mut self, va: u64) -> bool {
+        self.phys(va).is_some_and(|pa| self.history.ran.contains(&pa))
+    }
+    /// Recorded destinations of the indirect jump at `at`.
+    fn switch(&mut self, at: Key) -> Option<Term> {
+        let pa = self.phys(at.1)?;
+        let mut seen = self.history.jumps.get(&pa)?.clone();
+        seen.sort_by_key(|s| std::cmp::Reverse(s.1));
+        let mut to = [0; WAYS];
+        to.iter_mut().zip(seen).for_each(|(t, s)| *t = s.0);
+        Some(Term::Switch(at.0, to))
     }
 
     /// Current value of the pointer an indirect jump or call reads from a fixed address,
@@ -199,7 +224,7 @@ impl Finder<'_> {
             }
             0xff if i.reg & 7 == 4 => match self.predict(i, next) {
                 Some(t) if t != at.1 && self.fetch(t).is_some() => Term::Expect((at.0, t)),
-                _ => Term::Leave,
+                _ => self.switch(at).unwrap_or(Term::Leave),
             },
             0xff if i.reg & 7 == 2 => match self.predict(i, next) {
                 Some(t) => match self.inline(at, t, next) {
@@ -221,14 +246,14 @@ fn is_plain_jump(i: &Insn) -> bool {
 
 /// Collect the code reachable from `entry`, leaving out branches that have not been taken so far:
 /// most are error paths, and compact code matters more than anything else in the kernel.
-pub fn discover(c: &mut Cpu, entry: u64, ran: &HashSet<u64>) -> Option<Region> {
+pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
     let mut f = Finder {
         c,
         pages: vec![],
         ctxs: vec![Context { parent: 0, depth: 0, ret: 0, entry }],
         calls: HashMap::new(),
         code: HashMap::new(),
-        ran,
+        history,
     };
     let mut leaders: BTreeMap<Key, ()> = BTreeMap::new();
     let mut seen: HashSet<Key> = HashSet::new();
@@ -262,6 +287,7 @@ pub fn discover(c: &mut Cpu, entry: u64, ran: &HashSet<u64>) -> Option<Region> {
                             push(a);
                         }
                     }
+                    Term::Switch(ctx, to) => to.iter().filter(|t| **t != 0).for_each(|t| push((ctx, *t))),
                     Term::Leave => {}
                 }
                 break;

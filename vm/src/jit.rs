@@ -337,7 +337,7 @@ impl Emit<'_> {
     fn live_out(&self, b: usize) -> u8 {
         let blk = &self.r.blocks[b];
         let mut l = match blk.term {
-            Term::Leave | Term::Expect(_) => return L_ALL,
+            Term::Leave | Term::Expect(_) | Term::Switch(..) => return L_ALL,
             Term::Cond(c, ..) => match c >> 1 & 7 { 1 => L_CF, 3 => L_ALL, _ => L_REST },
             Term::Goto(_) => 0,
         };
@@ -552,6 +552,19 @@ impl Emit<'_> {
                 self.begin_else();
                 self.exit();
                 self.end_if();
+            }
+            Term::Switch(..) => {
+                let k = self.kind;
+                for t in blk.succs() {
+                    self.c.get(NEXT);
+                    self.c.i64(t.1 as i64);
+                    self.c.op(I64_EQ);
+                    self.begin_if(VOID);
+                    self.kind = k;
+                    self.branch(b, t);
+                    self.end_if();
+                }
+                self.exit();
             }
             Term::Leave => {}
         }
