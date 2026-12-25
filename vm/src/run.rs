@@ -61,6 +61,8 @@ struct Pending {
     func: crate::wasm::Code,
     pages: Vec<(u64, u64, u32)>,
     keep: Vec<Box<Insn>>,
+    /// Physical address and RIP of every entry.
+    entries: Vec<(u64, u64)>,
 }
 
 struct Compiled {
@@ -85,7 +87,8 @@ pub struct BlockCache {
     slots: Vec<Option<Slot>>,
     /// Compiled regions by entry physical address, RIP and privilege. Several versions can
     /// coexist when the same entry has been seen with different code behind it.
-    regions: HashMap<RegionKey, Vec<Compiled>, BuildHasherDefault<FastHash>>,
+    /// Each comes with the entry's number.
+    regions: HashMap<RegionKey, Vec<(std::rc::Rc<Compiled>, u32)>, BuildHasherDefault<FastHash>>,
     pending: Vec<Pending>,
     history: crate::region::History,
     /// Bytes and modules loaded since the cache was last emptied.
@@ -285,19 +288,25 @@ impl Cpu {
         }
         if helpers::PROFILE {
             helpers::event(match cache.regions.get(&(pa, rip, user)) {
-                Some(l) if l.iter().all(|c| c.pages.iter().any(|&(_, p, g)| self.mem.page_gen[(p / PAGE) as usize] != g)) => 0,
+                Some(l) if l.iter().all(|c| c.0.pages.iter().any(|&(_, p, g)| self.mem.page_gen[(p / PAGE) as usize] != g)) => 0,
                 Some(_) => 1,
                 None if cache.regions.keys().any(|k| k.0 == pa && k.2 == user) => 2,
                 None if user => 3,
                 None => 4,
             });
         }
+        let entries = r.entries.iter().map(|&va| {
+            let page = r.pages.iter().find(|p| p.0 == va & !(PAGE - 1)).unwrap();
+            (page.1 | va % PAGE, va)
+        });
+        let entries = entries.collect();
         let out = crate::jit::compile(&r, self, user);
         cache.pending.push(Pending {
             key,
             covers: r.blocks.iter().map(|b| b.key.1).collect(),
             hits: 0,
             func: out.func,
+            entries,
             pages: r.pages,
             keep: out.keep,
         });
@@ -333,12 +342,18 @@ impl Cpu {
         cache.stats.modules += 1;
         cache.stats.wasm_bytes += wasm.len() as u64;
         for (p, func) in cache.pending.drain(..).zip(first..) {
-            cache.regions.entry(p.key).or_default().push(Compiled { func, pages: p.pages, _keep: p.keep });
+            let r = std::rc::Rc::new(Compiled { func, pages: p.pages, _keep: p.keep });
+            for (n, (pa, rip)) in p.entries.into_iter().enumerate() {
+                let list = cache.regions.entry((pa, rip, p.key.2)).or_default();
+                // Prefer code that starts here: it was compiled because this is hot.
+                let at = if n == 0 { list.len() } else { 0 };
+                list.insert(at, (r.clone(), n as u32));
+            }
         }
         cache.stats.compile_ns += self.bus.now_ns() - t0;
     }
 
-    fn cache_jump(&mut self, rip: u64, func: u32, pages: &[(u64, u64, u32)]) {
+    fn cache_jump(&mut self, rip: u64, func: u32, entry: u32, pages: &[(u64, u64, u32)]) {
         let user = self.sel[CS] & 2 != 0;
         for p in pages {
             self.jc_pages[user as usize].insert(p.0);
@@ -349,24 +364,24 @@ impl Cpu {
         if set[k].rip != !0 {
             set[k ^ 1] = set[k];
         }
-        set[k] = JumpEnt::new(rip, func);
+        set[k] = JumpEnt::new(rip, func, entry);
     }
 
     /// Find a compiled region for the current RIP whose code is still mapped and unchanged.
-    fn find_region(&mut self, cache: &BlockCache) -> Option<u32> {
+    fn find_region(&mut self, cache: &BlockCache) -> Option<(u32, u32)> {
         let (rip, user) = (self.rip, self.user());
         let k = jc_slot(rip, user);
         let set = self.jc.half(user);
         for e in [set[k], set[k ^ 1]] {
             if e.rip == rip {
-                return Some(e.func);
+                return Some((e.func, e.entry));
             }
         }
         let pa = self.fetch_pa(rip).ok()?;
         helpers::event(5);
         let list = cache.regions.get(&(pa, rip, user))?;
         helpers::event(6);
-        let r = list.iter().rev().find(|r| {
+        let (r, n) = list.iter().rev().find(|(r, _)| {
             r.pages
                 .iter()
                 .all(|&(va, pa, gen)| {
@@ -374,8 +389,8 @@ impl Cpu {
                         && self.fetch_pa(va).is_ok_and(|p| p == pa)
                 })
         })?;
-        self.cache_jump(rip, r.func, &r.pages);
-        Some(r.func)
+        self.cache_jump(rip, r.func, n << 16, &r.pages);
+        Some((r.func, n << 16))
     }
 
     /// Run for up to `blocks` units of work, polling devices every so often.
@@ -400,7 +415,7 @@ impl Cpu {
                 }
                 self.shadow = false;
                 let func = if self.compile.is_none() { None } else { self.find_region(cache) };
-                let Some(func) = func else {
+                let Some((func, entry)) = func else {
                     self.step_block(cache);
                     credit -= 20;
                     continue;
@@ -412,7 +427,7 @@ impl Cpu {
                 }
                 // Come back soon when an interrupt is waiting for the guest to enable them.
                 let fuel = if pending { credit.min(100) } else { credit };
-                let status = enter(func, fuel);
+                let status = enter(func, fuel | entry as i32);
                 credit -= fuel - self.fuel;
                 cache.last_status = status;
                 credit -= 1;

@@ -40,12 +40,13 @@ fn jc_offset(user: bool) -> u32 {
 pub struct JumpEnt {
     pub rip: u64,
     pub func: u32,
-    pad: u32,
+    /// Entry number, in the upper half.
+    pub entry: u32,
 }
 impl JumpEnt {
-    pub const EMPTY: JumpEnt = JumpEnt { rip: !0, func: 0, pad: 0 };
-    pub fn new(rip: u64, func: u32) -> Self {
-        JumpEnt { rip, func, pad: 0 }
+    pub const EMPTY: JumpEnt = JumpEnt { rip: !0, func: 0, entry: 0 };
+    pub fn new(rip: u64, func: u32, entry: u32) -> Self {
+        JumpEnt { rip, func, entry }
     }
 }
 /// Multiplicative hash: nearby and page-aliased addresses must not collide.
@@ -163,6 +164,8 @@ struct Emit<'a> {
     labels: Vec<Label>,
     cpu: u32,
     user: bool,
+    /// Whether SYSCALL and SYSRET are enabled.
+    sce: bool,
     used_r: u32,
     mod_r: u32,
     used_x: u32,
@@ -219,6 +222,8 @@ pub fn compile(r: &Region, cpu: *const Cpu, user: bool) -> Compiled {
         labels: vec![],
         cpu: cpu as usize as u32,
         user,
+        // SAFETY: the caller passes the live CPU.
+        sce: unsafe { (*cpu).efer & 1 != 0 },
         used_r: 0,
         mod_r: 0,
         used_x: 0,
@@ -253,6 +258,17 @@ pub fn compile(r: &Region, cpu: *const Cpu, user: bool) -> Compiled {
     e.keep.clear();
     e.body();
     let body = std::mem::take(&mut e.c);
+    if r.entries.len() > 1 {
+        // The entry number comes in the upper half of the fuel.
+        e.c.get(FUEL);
+        e.c.i32(16);
+        e.c.op(I32_SHR_U);
+        e.c.set(TI);
+        e.c.get(FUEL);
+        e.c.i32(0xffff);
+        e.c.op(I32_AND);
+        e.c.set(FUEL);
+    }
     e.load_state();
     if crate::run::helpers::PROFILE {
         // Count region executions in `cpu.jit_runs`.
@@ -339,7 +355,7 @@ impl Emit<'_> {
         let mut l = match blk.term {
             Term::Leave | Term::Expect(_) | Term::Switch(..) => return L_ALL,
             Term::Cond(c, ..) => match c >> 1 & 7 { 1 => L_CF, 3 => L_ALL, _ => L_REST },
-            Term::Goto(_) => 0,
+            Term::Goto(_) | Term::Enter => 0,
         };
         for s in blk.succs() {
             l |= match self.r.target(s) {
@@ -566,6 +582,16 @@ impl Emit<'_> {
                 }
                 self.exit();
             }
+            Term::Enter => {
+                self.c.get(TI);
+                self.c.op(0x0e);
+                // The last destination is for all other numbers.
+                uleb(&mut self.c.0, blk.entries.len() as u64 - 1);
+                for t in &blk.entries {
+                    let d = self.depth(Label::Merge(self.r.target(*t).unwrap()));
+                    uleb(&mut self.c.0, d as u64);
+                }
+            }
             Term::Leave => {}
         }
     }
@@ -668,6 +694,8 @@ impl Emit<'_> {
             c.hint(way == 0);
             c.ops(&[0x04, VOID]);
             c.get(FUEL);
+            entry(c, 0x28, 12);
+            c.op(I32_OR);
             entry(c, 0x28, 8);
             c.ops(&[0x13, 0, 0, 0x0b]);
         }
@@ -2018,6 +2046,96 @@ impl Emit<'_> {
         true
     }
 
+    fn field(&mut self, op: u8, at: usize) {
+        self.c.i32(0);
+        self.c.mem(op, self.cpu + at as u32);
+    }
+    /// Set all flags from local A.
+    fn set_eflags(&mut self) {
+        self.c.get(A);
+        self.c.i64(ARITH as i64);
+        self.c.op(I64_AND);
+        self.c.set(CCD);
+        self.c.i32((K_FLAGS << 2) as i32);
+        self.c.set(OP);
+        self.c.i32(0);
+        self.c.get(A);
+        self.c.i64(!ARITH as i64);
+        self.c.op(I64_AND);
+        self.c.i64(2);
+        self.c.op(I64_OR);
+        self.c.mem(0x37, self.cpu + offset_of!(Cpu, rflags) as u32);
+    }
+    /// Load CS and SS with the selector in the upper bits of STAR plus these offsets.
+    fn star_selectors(&mut self, shift: i64, cs: i32, ss: i32, rpl: i32) {
+        for (seg, add) in [(CS, cs), (SS, ss)] {
+            self.c.i32(0);
+            self.field(0x29, offset_of!(Cpu, star));
+            self.c.i64(shift);
+            self.c.ops(&[I64_SHR_U, I32_WRAP]);
+            self.c.i32(0xfffc);
+            self.c.op(I32_AND);
+            self.c.i32(add + rpl);
+            self.c.op(I32_ADD);
+            self.c.mem(0x3b, self.cpu + (offset_of!(Cpu, sel) + seg * 2) as u32);
+        }
+    }
+    /// Leave for NEXT at a known, different privilege level.
+    fn cross(&mut self, user: bool) {
+        self.spill_state();
+        let table = self.cpu + offset_of!(Cpu, jc) as u32 + jc_offset(user);
+        self.hash_next(Some(user));
+        self.dispatch(Some(table));
+        self.c.i32(0);
+        self.c.get(NEXT);
+        self.c.mem(0x37, self.cpu + offset_of!(Cpu, rip) as u32);
+        self.c.i32(0);
+        self.c.get(FUEL);
+        self.c.mem(0x36, self.cpu + offset_of!(Cpu, fuel) as u32);
+        self.c.i32(ST_NEXT);
+        self.c.op(0x0f);
+    }
+    fn syscall(&mut self) {
+        self.flags();
+        self.field(0x29, offset_of!(Cpu, rflags));
+        self.c.i64(!ARITH as i64);
+        self.c.ops(&[I64_AND, I64_OR]);
+        self.c.i64(!RF as i64);
+        self.c.op(I64_AND);
+        self.c.i64(2);
+        self.c.op(I64_OR);
+        self.c.set(T);
+        let rcx = self.def_r(1);
+        self.c.i64(self.next as i64);
+        self.c.set(rcx);
+        let r11 = self.def_r(11);
+        self.c.get(T);
+        self.c.set(r11);
+        self.c.get(T);
+        self.field(0x29, offset_of!(Cpu, sfmask));
+        self.c.i64(-1);
+        self.c.ops(&[I64_XOR, I64_AND]);
+        self.c.set(A);
+        self.set_eflags();
+        self.star_selectors(32, 0, 8, 0);
+        self.field(0x29, offset_of!(Cpu, lstar));
+        self.c.set(NEXT);
+        self.cross(false);
+    }
+    fn sysret(&mut self) {
+        let r11 = self.use_r(11);
+        self.c.get(r11);
+        self.c.i64((ARITH | TF | IF | DF | IOPL | NT | AC | ID) as i64);
+        self.c.op(I64_AND);
+        self.c.set(A);
+        self.set_eflags();
+        self.star_selectors(48, 16, 8, 3);
+        let rcx = self.use_r(1);
+        self.c.get(rcx);
+        self.c.set(NEXT);
+        self.cross(true);
+    }
+
     /// Flags of BT and its relatives, with the bit in T.
     fn bit_flags(&mut self) {
         if self.live == 0 {
@@ -2047,6 +2165,8 @@ impl Emit<'_> {
         let bsz = if op & 1 == 0 { 1 } else { osz };
         match op {
             0x0d | 0x18..=0x1f => {}
+            0x05 if self.leaving && self.sce => self.syscall(),
+            0x07 if self.leaving && self.sce && !self.user && i.w() => self.sysret(),
             0x01 if i.rm_is_reg && i.reg & 7 == 7 && i.rm & 7 == 0 && !self.user => {
                 // SWAPGS
                 let gs = self.cpu + (offset_of!(Cpu, base) + GS * 8) as u32;

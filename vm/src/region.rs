@@ -8,10 +8,12 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MAX_INSNS: usize = 700;
 const MAX_BLOCKS: usize = 140;
-/// Calls are not inlined by default: measured on bash, awk and xz it cut region crossings by
+/// Calls in programs are not inlined: measured on bash, awk and xz it cut region crossings by
 /// more than half but ran slower, since every crossing then saves and reloads the registers
 /// of all the merged functions, and V8 takes far longer to optimise the larger bodies.
-const MAX_INLINE_DEPTH: u32 = 0;
+const INLINE_USER: u32 = 0;
+/// Kernel functions are small, and even smaller without the branches that never run.
+const INLINE_KERNEL: u32 = 2;
 
 /// Destinations of an indirect jump that can stay in the region.
 pub const WAYS: usize = 16;
@@ -38,6 +40,8 @@ pub enum Term {
     Expect(Key),
     /// The same with several candidates, most frequent first; unused places are 0.
     Switch(u32, [u64; WAYS]),
+    /// Start of a region with several entries: go to the one asked for.
+    Enter,
     /// Control leaves through the final instruction.
     Leave,
 }
@@ -47,6 +51,8 @@ pub struct Block {
     /// Instructions with their addresses. A Goto/Cond jump instruction is not included.
     pub insns: Vec<(u64, Insn)>,
     pub term: Term,
+    /// Destinations of `Term::Enter`.
+    pub entries: Vec<Key>,
 }
 
 struct Context {
@@ -68,6 +74,9 @@ pub struct Region {
     pub merge: Vec<bool>,
     /// Virtual page, physical page and content generation the code was read from.
     pub pages: Vec<(u64, u64, u32)>,
+    /// Addresses where the region can be entered, by entry number. Besides the start these are
+    /// return addresses, so that a function is not compiled again from each of its calls on.
+    pub entries: Vec<u64>,
 }
 
 impl Block {
@@ -76,6 +85,7 @@ impl Block {
             Term::Goto(a) | Term::Expect(a) => vec![a],
             Term::Cond(_, a, b) => vec![a, b],
             Term::Switch(ctx, to) => to.iter().filter(|t| **t != 0).map(|t| (ctx, *t)).collect(),
+            Term::Enter => self.entries.clone(),
             Term::Leave => vec![],
         }
         .into_iter()
@@ -122,6 +132,7 @@ struct Finder<'a> {
     calls: HashMap<Key, u32>,
     code: HashMap<u64, Insn>,
     history: &'a History,
+    max_depth: u32,
 }
 
 impl Finder<'_> {
@@ -184,7 +195,7 @@ impl Finder<'_> {
             return Some(n);
         }
         let depth = self.ctxs[site.0 as usize].depth + 1;
-        if depth > MAX_INLINE_DEPTH {
+        if depth > self.max_depth || !self.has_run(target) {
             return None;
         }
         let mut k = site.0;
@@ -239,6 +250,8 @@ impl Finder<'_> {
     }
 }
 
+const ENTER: Key = (u32::MAX, 0);
+
 /// Whether the emitter handles this jump entirely through the block terminator.
 fn is_plain_jump(i: &Insn) -> bool {
     matches!(i.op, 0xe9 | 0xeb | 0x70..=0x7f | 0x180..=0x18f)
@@ -247,6 +260,7 @@ fn is_plain_jump(i: &Insn) -> bool {
 /// Collect the code reachable from `entry`, leaving out branches that have not been taken so far:
 /// most are error paths, and compact code matters more than anything else in the kernel.
 pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
+    let max_depth = if c.user() { INLINE_USER } else { INLINE_KERNEL };
     let mut f = Finder {
         c,
         pages: vec![],
@@ -254,12 +268,14 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
         calls: HashMap::new(),
         code: HashMap::new(),
         history,
+        max_depth,
     };
     let mut leaders: BTreeMap<Key, ()> = BTreeMap::new();
     let mut seen: HashSet<Key> = HashSet::new();
     let mut terms: HashMap<Key, Term> = HashMap::new();
+    let mut entries = vec![(0, entry)];
     // One queue per inline depth: outer code gets the size budget first.
-    let mut work: Vec<VecDeque<Key>> = vec![VecDeque::new(); MAX_INLINE_DEPTH as usize + 1];
+    let mut work: Vec<VecDeque<Key>> = vec![VecDeque::new(); max_depth as usize + 1];
     work[0].push_back((0, entry));
     while let Some(start) = work.iter_mut().find_map(|q| q.pop_front()) {
         if leaders.contains_key(&start) || leaders.len() >= MAX_BLOCKS {
@@ -272,6 +288,9 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
             seen.insert(at);
             if let Some(t) = f.term(at, &i) {
                 terms.insert(at, t);
+                let returns = matches!(i.op, 0xe8 | 0x105) || i.op == 0xff && i.reg & 7 == 2;
+                let back = (at.0, at.1.wrapping_add(i.len as u64));
+                let back = (t == Term::Leave && returns && at.0 == 0 && !f.c.user() && f.has_run(back.1)).then_some(back);
                 let (ta, tb) = match t {
                     Term::Cond(_, a, b) => (f.has_run(a.1), f.has_run(b.1)),
                     _ => (true, true),
@@ -288,7 +307,13 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
                         }
                     }
                     Term::Switch(ctx, to) => to.iter().filter(|t| **t != 0).for_each(|t| push((ctx, *t))),
-                    Term::Leave => {}
+                    Term::Leave | Term::Enter => {}
+                }
+                if let Some(back) = back {
+                    push(back);
+                    if !entries.contains(&back) {
+                        entries.push(back);
+                    }
                 }
                 break;
             }
@@ -320,20 +345,47 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
             continue;
         }
         index.insert(start, blocks.len());
-        blocks.push(Block { key: start, insns, term });
+        blocks.push(Block { key: start, insns, term, entries: vec![] });
     }
     let e = *index.get(&(0, entry))?;
+    entries.retain(|k| index.contains_key(k));
     let mut r = Region {
-        rpo: vec![usize::MAX; blocks.len()],
-        idom: vec![usize::MAX; blocks.len()],
-        loop_head: vec![false; blocks.len()],
-        merge: vec![false; blocks.len()],
+        rpo: vec![],
+        idom: vec![],
+        loop_head: vec![],
+        merge: vec![],
         order: vec![],
         blocks,
         index,
         pages: f.pages,
+        entries: vec![],
     };
-    r.analyse(e);
+    loop {
+        if entries.len() == 1 {
+            r.analyse(e);
+        } else {
+            if r.blocks.last().unwrap().term != Term::Enter {
+                r.blocks.push(Block { key: ENTER, insns: vec![], term: Term::Enter, entries: vec![] });
+            }
+            let root = r.blocks.len() - 1;
+            r.blocks[root].entries = entries.clone();
+            r.analyse(root);
+        }
+        // Edges that structured code cannot follow go through the dispatcher, so what they
+        // lead to must be an entry.
+        let n = entries.len();
+        for &b in &r.order {
+            for k in r.blocks[b].succs() {
+                if r.target(k).is_some_and(|t| !r.internal(b, t)) && !entries.contains(&k) {
+                    entries.push(k);
+                }
+            }
+        }
+        if entries.len() == n {
+            break;
+        }
+    }
+    r.entries = entries.iter().map(|k| k.1).collect();
     Some(r)
 }
 
@@ -356,6 +408,10 @@ impl Region {
     fn analyse(&mut self, entry: usize) {
         // Iterative depth-first search for a postorder.
         let n = self.blocks.len();
+        self.rpo = vec![usize::MAX; n];
+        self.idom = vec![usize::MAX; n];
+        self.loop_head = vec![false; n];
+        self.merge = vec![false; n];
         let succ: Vec<Vec<usize>> =
             self.blocks.iter().map(|b| b.succs().filter_map(|s| self.target(s)).collect()).collect();
         let mut seen = vec![false; n];
@@ -413,7 +469,8 @@ impl Region {
         }
         for &b in &self.order {
             let fwd = pred[b].iter().filter(|&&p| self.rpo[p] < self.rpo[b]).count();
-            self.merge[b] = fwd > 1;
+            // Entries are reached by a jump table, which needs a label for each.
+            self.merge[b] = fwd > 1 || pred[b].iter().any(|&p| self.blocks[p].term == Term::Enter);
             self.loop_head[b] =
                 pred[b].iter().any(|&p| self.rpo[p] >= self.rpo[b] && self.dominates(b, p));
         }

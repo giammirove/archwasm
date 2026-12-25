@@ -4,8 +4,12 @@
 cd "$(dirname "$0")/.."
 node=${NODE:-build/node-dl/current/bin/node} rounds=$1 cores=$(cat /sys/devices/cpu_core/cpus 2>/dev/null || echo 0-3); shift
 dir=$(mktemp -d build/tmp/cmp.XXXXXX); trap 'rm -rf "$dir"' EXIT
-for ((k = 0; k < rounds; k++)); do n=0
-  for v in "$@"; do CORE=$v timeout 250 taskset -c "$cores" "$node" bench/run.mjs "${CMD:-bash /bench/all.sh}" > "$dir/$n.$k"; n=$((n + 1)); done
+all=("$@")
+for ((k = 0; k < rounds; k++)); do
+  for ((j = 0; j < $#; j++)); do
+    n=$((k % 2 ? $# - 1 - j : j)) # every other round backwards: the laptop slows down as it warms up
+    CORE=${all[n]} timeout 250 taskset -c "$cores" "$node" bench/run.mjs "${CMD:-bash /bench/all.sh}" > "$dir/$n.$k"
+  done
 done
 python3 -I - "$dir" "$rounds" "$@" <<'P'
 import sys, re
