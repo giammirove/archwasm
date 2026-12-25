@@ -1,9 +1,34 @@
 # Arch Linux on WebAssembly
 
+> **The goal of this project is to check what Claude can do mostly unsupervised while I eat the
+> Christmas lunch with my family** (25 December 2026).
+
 A web page that boots an unmodified Linux 7.4 kernel and stock Arch Linux with systemd. A PC
 emulator written in Rust translates x86-64 code to WebAssembly while it runs. pacman works
-without a server, and changes are kept in the browser. See [PLAN.md](PLAN.md) for the design,
-speed and limits.
+without a server of its own, and the running machine is saved in the browser: close the page, and
+the next visit goes on where you stopped. It is tested in Chromium. It also runs on a phone,
+slowly. See [PLAN.md](PLAN.md) for the design, speed and limits.
+
+## Compared with unkernel
+
+[unkernel](https://github.com/pithings/unkernel) also runs Linux in a web page, but compiles the
+kernel itself to WebAssembly and emulates only the programs. It is well ahead on speed and
+features. This project runs the official x86-64 Arch packages on an unmodified kernel.
+
+| | unkernel | This project |
+|---|---|---|
+| Kernel | Linux 7.x ported to WebAssembly | unmodified Linux 7.4, emulated |
+| Programs | ARM (aarch64); x86-64 through a second emulator | x86-64 |
+| Distributions | Alpine, Debian; boots Ubuntu with systemd | Arch Linux with systemd |
+| Starting processes | about native speed | about 20 times slower than native |
+| Computation | "well behind native" | about 14 times slower than native on average |
+| Internet | any TCP connection, through a proxy server | HTTP to sites that allow web pages (CORS), no proxy |
+| CPUs | several | one |
+| Display | desktop apps, graphics, sound | one text terminal |
+| Browsers | Chrome, Edge, Firefox, Safari | Chromium |
+
+The unkernel column is from its README on 25 December 2026, not from tests of our own. Ours was
+measured on one laptop, whose speed varied between runs.
 
 ## Build
 
