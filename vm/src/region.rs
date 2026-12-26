@@ -22,6 +22,9 @@ pub const WAYS: usize = 16;
 /// It pays where all system calls come in: a simple one then stays in one region.
 const LIMITS: (usize, usize, u32, usize) = (MAX_INSNS, MAX_BLOCKS, INLINE_KERNEL, WAYS);
 const LIMITS_SYSCALL: (usize, usize, u32, usize) = (1400, 320, 4, 4);
+/// Larger functions are shared by their callers instead of being copied into them, counting only
+/// what has run.
+const MAX_CALLEE: usize = 48;
 /// Longest jump table looked at.
 const TABLE: u64 = 600;
 
@@ -51,6 +54,8 @@ pub enum Term {
     Expect(Key),
     /// The same with several candidates, most frequent first; unused places are 0.
     Switch(u32, [u64; WAYS]),
+    /// Call a function outside the region, then go on at the return address.
+    Call(Key),
     /// Start of a region with several entries: go to the one asked for.
     Enter,
     /// Control leaves through the final instruction.
@@ -95,7 +100,7 @@ pub struct Region {
 impl Block {
     pub fn succs(&self) -> impl Iterator<Item = Key> {
         match self.term {
-            Term::Goto(a) | Term::Expect(a) => vec![a],
+            Term::Goto(a) | Term::Expect(a) | Term::Call(a) => vec![a],
             Term::Cond(_, a, b) => vec![a, b],
             Term::Switch(ctx, to) => to.iter().filter(|t| **t != 0).map(|t| (ctx, *t)).collect(),
             Term::Enter => self.entries.clone(),
@@ -147,6 +152,9 @@ struct Finder<'a> {
     history: &'a History,
     max_depth: u32,
     max_ways: usize,
+    /// Largest function to inline, and the sizes found so far.
+    max_callee: usize,
+    sizes: HashMap<u64, usize>,
 }
 
 impl Finder<'_> {
@@ -222,6 +230,47 @@ impl Finder<'_> {
         Some(self.c.mem.r64(pa))
     }
 
+    /// Instructions of the function at `entry` that are on paths taken so far, without those of
+    /// the functions it calls. Stops counting soon after `max_callee`.
+    fn size(&mut self, entry: u64) -> usize {
+        if self.max_callee == usize::MAX {
+            return 0;
+        }
+        if let Some(&n) = self.sizes.get(&entry) {
+            return n;
+        }
+        // The region must not come to depend on code that is only looked at.
+        let pages = self.pages.len();
+        let code = std::mem::take(&mut self.code);
+        let (mut seen, mut work) = (HashSet::new(), vec![entry]);
+        while let Some(mut at) = work.pop() {
+            while seen.len() <= self.max_callee && seen.insert(at) {
+                let Some(i) = self.fetch(at) else { break };
+                let next = at.wrapping_add(i.len as u64);
+                let to = next.wrapping_add(i.imm as u64);
+                match i.op {
+                    0xe9 | 0xeb => work.push(to),
+                    0x70..=0x7f | 0x180..=0x18f => {
+                        let (a, b) = (self.has_run(to), self.has_run(next));
+                        work.extend([(a || !b).then_some(to), (b || !a).then_some(next)].into_iter().flatten());
+                    }
+                    0xe8 => work.push(next),
+                    0xff if i.reg & 7 == 2 => work.push(next),
+                    _ if crate::run::ends_block(&i) => {}
+                    _ => {
+                        at = next;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        self.pages.truncate(pages);
+        self.code = code;
+        self.sizes.insert(entry, seen.len());
+        seen.len()
+    }
+
     /// Context for inlining a call from `site` to `target`, unless too deep or recursive.
     fn inline(&mut self, site: Key, target: u64, ret: u64) -> Option<u32> {
         if let Some(&n) = self.calls.get(&site) {
@@ -242,7 +291,7 @@ impl Finder<'_> {
             k = self.ctxs[k as usize].parent;
         }
         // Calls to the next instruction and to unreadable code are not worth following.
-        if target == ret || self.fetch(target).is_none() {
+        if target == ret || self.size(target) > self.max_callee || self.fetch(target).is_none() {
             return None;
         }
         self.ctxs.push(Context { parent: site.0, depth, ret, entry: target });
@@ -260,7 +309,7 @@ impl Finder<'_> {
             0x70..=0x7f | 0x180..=0x18f => Term::Cond(i.op as u8 & 15, (at.0, to), (at.0, next)),
             0xe8 => match self.inline(at, to, next) {
                 Some(n) => Term::Goto((n, to)),
-                None => Term::Leave,
+                None => Term::Call((at.0, next)),
             },
             0xc2 | 0xc3 if at.0 != 0 => {
                 let c = &self.ctxs[at.0 as usize];
@@ -273,9 +322,9 @@ impl Finder<'_> {
             0xff if i.reg & 7 == 2 => match self.predict(i, next) {
                 Some(t) => match self.inline(at, t, next) {
                     Some(n) => Term::Expect((n, t)),
-                    None => Term::Leave,
+                    None => Term::Call((at.0, next)),
                 },
-                None => Term::Leave,
+                None => Term::Call((at.0, next)),
             },
             _ if crate::run::ends_block(i) => Term::Leave,
             _ => return None,
@@ -296,6 +345,7 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
     let limits = if !c.user() && entry == c.lstar { LIMITS_SYSCALL } else { LIMITS };
     let (max_insns, max_blocks, max_depth, max_ways) = limits;
     let max_depth = if c.user() { INLINE_USER } else { max_depth };
+    let (user, lstar) = (c.user(), c.lstar);
     let mut f = Finder {
         c,
         pages: vec![],
@@ -305,6 +355,8 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
         history,
         max_depth,
         max_ways,
+        max_callee: if !user && entry != lstar { MAX_CALLEE } else { usize::MAX },
+        sizes: HashMap::new(),
     };
     let mut leaders: BTreeMap<Key, ()> = BTreeMap::new();
     let mut seen: HashSet<Key> = HashSet::new();
@@ -327,17 +379,20 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
                 terms.insert(at, t);
                 let returns = matches!(i.op, 0xe8 | 0x105) || i.op == 0xff && i.reg & 7 == 2;
                 let back = (at.0, at.1.wrapping_add(i.len as u64));
-                let back = (t == Term::Leave && returns && at.0 == 0 && !f.c.user() && f.has_run(back.1)).then_some(back);
+                let back = (matches!(t, Term::Leave | Term::Call(_)) && returns && at.0 == 0 && !f.c.user() && f.has_run(back.1)).then_some(back);
                 let (ta, tb) = match t {
                     Term::Cond(_, a, b) => (f.has_run(a.1), f.has_run(b.1)),
                     _ => (true, true),
                 };
+                let ran = matches!(t, Term::Call(a) if f.has_run(a.1));
                 if let Term::Switch(_, known) = t {
                     f.table_cuts(at.1, &i, &known, &mut cuts);
                 }
                 let mut push = |k: Key| work[f.ctxs[k.0 as usize].depth as usize].push_back(k);
                 match t {
                     Term::Goto(a) | Term::Expect(a) => push(a),
+                    Term::Call(a) if ran => push(a),
+                    Term::Call(_) => {}
                     Term::Cond(_, a, b) => {
                         if tb || !ta {
                             push(b);

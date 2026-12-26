@@ -587,6 +587,7 @@ impl Cpu {
                 }
                 // Come back soon when an interrupt is waiting for the guest to enable them.
                 let fuel = if pending { credit.min(100) } else { credit };
+                (self.calls, self.expect) = (0, !0);
                 let status = enter(func, fuel | entry as i32);
                 credit -= fuel - self.fuel;
                 cache.last_status = status;

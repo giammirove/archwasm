@@ -490,6 +490,9 @@ impl Cpu {
 
     /// Forget which compiled regions correspond to which RIPs; they are revalidated on reuse.
     pub fn flush_regions(&mut self, kernel: bool, user: bool) {
+        if kernel || user {
+            self.calls = self.calls.saturating_add(1 << 20);
+        }
         for (k, flush) in [kernel, user].into_iter().enumerate() {
             if flush && !self.jc_pages[k].empty {
                 crate::run::helpers::event(11 + k);

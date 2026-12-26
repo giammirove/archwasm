@@ -1,7 +1,26 @@
 //! Minimal WebAssembly binary encoder.
 
 #[derive(Default)]
-pub struct Code(pub Vec<u8>, pub Hints);
+pub struct Code(pub Vec<u8>, pub Hints, pub Trace);
+
+/// Accesses to the first 64 locals, one bit each, since the trace was last taken.
+#[derive(Default, Clone, Copy)]
+pub struct Trace {
+    /// Read before being written for certain.
+    pub used: u64,
+    /// Written on every way through.
+    pub set: u64,
+    /// Written on some ways.
+    pub maybe: u64,
+    /// Locals that may differ from their copy in memory, kept up to date by `set`.
+    pub dirty: u64,
+    /// Locals that hold their value.
+    pub valid: u64,
+    /// Open blocks, now and where code is unconditional.
+    pub depth: i32,
+    pub base: i32,
+    pub off: bool,
+}
 
 /// Offsets of `if` instructions that are nearly always (true) or hardly ever taken.
 pub type Hints = Vec<(u32, bool)>;
@@ -38,7 +57,7 @@ macro_rules! ops {
 }
 ops! {
     I32_EQZ = 0x45; I32_EQ = 0x46; I32_NE = 0x47; I32_LT_S = 0x48; I32_LT_U = 0x49;
-    I32_GT_S = 0x4a; I32_GT_U = 0x4b; I32_LE_S = 0x4c; I32_LE_U = 0x4d; I32_GE_U = 0x4f;
+    I32_GT_S = 0x4a; I32_GT_U = 0x4b; I32_LE_S = 0x4c; I32_LE_U = 0x4d; I32_GE_S = 0x4e; I32_GE_U = 0x4f;
     I64_EQZ = 0x50; I64_EQ = 0x51; I64_NE = 0x52; I64_LT_S = 0x53; I64_LT_U = 0x54;
     I64_GT_S = 0x55; I64_GT_U = 0x56; I64_LE_S = 0x57; I64_LE_U = 0x58; I64_GE_U = 0x5a;
     F32_EQ = 0x5b; F32_NE = 0x5c; F32_LT = 0x5d; F64_EQ = 0x61; F64_NE = 0x62; F64_LT = 0x63;
@@ -59,20 +78,47 @@ ops! {
 
 impl Code {
     pub fn op(&mut self, b: u8) {
+        match b {
+            2..=4 => self.2.depth += 1,
+            0x0b => self.2.depth -= 1,
+            _ => {}
+        }
         self.0.push(b);
     }
     pub fn ops(&mut self, b: &[u8]) {
+        b.iter().for_each(|b| self.op(*b));
+    }
+    /// Operands that are not opcodes.
+    pub fn bytes(&mut self, b: &[u8]) {
         self.0.extend_from_slice(b);
     }
+    fn written(&mut self, l: u32) {
+        let t = &mut self.2;
+        if t.off || l >= 64 {
+            return;
+        }
+        t.dirty |= 1 << l;
+        if t.depth == t.base {
+            t.set |= 1 << l;
+            t.valid |= 1 << l;
+        } else {
+            t.maybe |= 1 << l;
+        }
+    }
     pub fn get(&mut self, l: u32) {
+        if !self.2.off && l < 64 {
+            self.2.used |= 1 << l & !self.2.set;
+        }
         self.op(0x20);
         uleb(&mut self.0, l as u64);
     }
     pub fn set(&mut self, l: u32) {
+        self.written(l);
         self.op(0x21);
         uleb(&mut self.0, l as u64);
     }
     pub fn tee(&mut self, l: u32) {
+        self.written(l);
         self.op(0x22);
         uleb(&mut self.0, l as u64);
     }

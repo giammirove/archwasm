@@ -73,6 +73,10 @@ const A: u32 = 21;
 const B: u32 = 22;
 const T: u32 = 23;
 const NEXT: u32 = 24;
+/// Compiled calls that may be open at once: each takes a frame on the wasm stack.
+const MAX_CALLS: i32 = 100;
+/// In TI: return to the compiled call instead of looking up NEXT.
+const RETURN: i32 = -1;
 const U: u32 = 25;
 const OP: u32 = 26;
 const ST: u32 = 27;
@@ -93,7 +97,9 @@ const GROUP_LOCALS: usize = 6;
 const GROUP_SPAN: i64 = 32;
 /// The same in the kernel's fixed areas, where page boundaries do not matter; less than a page.
 const AREA_SPAN: i64 = 2048;
-const LOCALS: &[(u32, u8)] = &[(25, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32)];
+const LOCALS: &[(u32, u8)] = &[(25, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32), (1, I64)];
+/// `cpu.expect` as it was before a call.
+const EXPECT: u32 = G + GROUP_LOCALS as u32;
 
 const IMPORTS: &[(&str, &[u8], &[u8])] = &[
     ("jit_ld", &[I64, I32], &[I64]),
@@ -130,6 +136,8 @@ enum Kind {
 #[derive(Clone, Copy, PartialEq)]
 enum Label {
     Exit,
+    /// Exit after storing the registers in the set that U says.
+    Cold,
     Loop(usize),
     Merge(usize),
     Plain,
@@ -172,6 +180,21 @@ struct Known {
     groups: Vec<usize>,
 }
 
+/// See `Trace`.
+#[derive(Clone, Copy, Default)]
+struct Effect {
+    used: u64,
+    set: u64,
+    maybe: u64,
+    /// State is stored.
+    spill: bool,
+    /// All state is replaced by what is in memory.
+    reload: bool,
+}
+
+/// The locals that hold guest state.
+const STATE: u64 = 0xffff << R | 0xffff << X | 1 << CCD | 1 << CCS | 1 << OP;
+
 enum Access {
     Single,
     /// Translate the range of this group.
@@ -193,10 +216,18 @@ struct Emit<'a> {
     live_cpu: *mut Cpu,
     /// Whether SYSCALL and SYSRET are enabled.
     sce: bool,
-    used_r: u32,
-    mod_r: u32,
-    used_x: u32,
-    mod_x: u32,
+    /// What each block's instructions, and then its end, do to the guest state's locals.
+    effects: Vec<Vec<Effect>>,
+    /// State that may differ from memory at each block's start and end.
+    dirty: Vec<(u64, u64)>,
+    /// State that is read later, or stored on leaving, before being replaced.
+    live_state: Vec<Vec<u64>>,
+    /// Position in the current block, and state valid at each block's end.
+    pos: usize,
+    seen_live: Vec<u64>,
+    valid_out: Vec<u64>,
+    /// Sets of state stored on unusual ways out.
+    cold: Vec<u64>,
     kind: Kind,
     /// Whether the current block has changed `kind` or might have, given another entry kind.
     touched: bool,
@@ -217,6 +248,10 @@ struct Emit<'a> {
     syms: [Sym; 16],
     abs: u32,
     next_sym: u32,
+    /// The current instruction calls a function that is not part of the region.
+    calling: bool,
+    /// Some path ends in a return.
+    returns: bool,
     /// Numbers given to sums of a base and a scaled index.
     sums: std::collections::HashMap<(u32, u32, u8), u32>,
     /// Symbolic value of VA.
@@ -234,6 +269,7 @@ struct Emit<'a> {
     accesses: Vec<usize>,
     access_no: usize,
     planned: bool,
+    planned_state: bool,
 }
 
 /// Combine compiled regions into one module.
@@ -262,10 +298,13 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         live_cpu: cpu,
         // SAFETY: the caller passes the live CPU.
         sce: unsafe { (*cpu).efer & 1 != 0 },
-        used_r: 0,
-        mod_r: 0,
-        used_x: 0,
-        mod_x: 0,
+        effects: r.blocks.iter().map(|b| vec![Effect::default(); b.insns.len() + 1]).collect(),
+        dirty: vec![(0, 0); n],
+        live_state: r.blocks.iter().map(|b| vec![0; b.insns.len() + 2]).collect(),
+        pos: 0,
+        seen_live: vec![0; n],
+        valid_out: vec![0; n],
+        cold: vec![],
         kind: Kind::Unknown,
         touched: false,
         out_kind: vec![None; n],
@@ -279,6 +318,8 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         syms: [Sym { id: 0, off: 0 }; 16],
         abs: 0,
         next_sym: 0,
+        calling: false,
+        returns: false,
         sums: Default::default(),
         va: Sym { id: 0, off: 0 },
         base_depth: 0,
@@ -290,14 +331,18 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         accesses: vec![],
         access_no: 0,
         planned: false,
+        planned_state: false,
     };
     e.flag_liveness();
     // The first pass discovers register usage and flag kinds; the second emits final code.
     e.body();
     e.solve_kinds();
     e.plan_groups();
+    e.solve_state();
+    e.planned_state = true;
     e.c = Code::default();
     e.keep.clear();
+    e.cold.clear();
     e.body();
     let body = std::mem::take(&mut e.c);
     if r.entries.len() > 1 {
@@ -311,7 +356,7 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         e.c.op(I32_AND);
         e.c.set(FUEL);
     }
-    e.load_state();
+    e.load_state(e.live_state[r.order[0]][0]);
     if crate::run::helpers::PROFILE {
         // Count region executions in `cpu.jit_runs`.
         let at = e.cpu + offset_of!(Cpu, jit_runs) as u32;
@@ -323,10 +368,20 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         e.c.mem(0x37, at);
     }
     let mut c = std::mem::take(&mut e.c);
-    c.ops(&[0x02, VOID]);
+    c.ops(&[0x02, VOID, 0x02, VOID]);
     c.append(&body);
     c.op(0x0b);
     e.c = c;
+    for (k, set) in std::mem::take(&mut e.cold).into_iter().enumerate() {
+        e.c.get(U);
+        e.c.i64(k as i64);
+        e.c.op(I64_EQ);
+        e.c.ops(&[0x04, VOID]);
+        e.store_state(set);
+        e.c.br(1);
+        e.c.op(0x0b);
+    }
+    e.c.op(0x0b);
     e.exit_sequence();
     e.c.op(0x0b);
     Compiled { func: function(LOCALS, &e.c), keep: e.keep }
@@ -397,7 +452,7 @@ impl Emit<'_> {
     fn live_out(&self, b: usize) -> u8 {
         let blk = &self.r.blocks[b];
         let mut l = match blk.term {
-            Term::Leave | Term::Expect(_) | Term::Switch(..) => return L_ALL,
+            Term::Leave | Term::Expect(_) | Term::Switch(..) | Term::Call(_) => return L_ALL,
             Term::Cond(c, ..) => match c >> 1 & 7 { 1 => L_CF, 3 => L_ALL, _ => L_REST },
             Term::Goto(_) | Term::Enter => 0,
         };
@@ -408,6 +463,67 @@ impl Emit<'_> {
             };
         }
         l
+    }
+
+    /// Find where state may differ from memory, then where it is needed.
+    fn solve_state(&mut self) {
+        let r = self.r;
+        let inner = |b: usize| r.blocks[b].succs().into_iter().filter_map(move |s| r.target(s)).filter(move |t| r.internal(b, *t));
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &r.order {
+                let out = self.effects[b].iter().fold(self.dirty[b].0, |d, e| if e.reload { 0 } else { d | e.set | e.maybe });
+                self.dirty[b].1 = out;
+                for t in inner(b) {
+                    changed |= out & !self.dirty[t].0 != 0;
+                    self.dirty[t].0 |= out;
+                }
+            }
+        }
+        changed = true;
+        while changed {
+            changed = false;
+            for &b in r.order.iter().rev() {
+                let mut dirty = vec![self.dirty[b].0];
+                for e in &self.effects[b] {
+                    let d = *dirty.last().unwrap();
+                    dirty.push(if e.reload { 0 } else { d | e.set | e.maybe });
+                }
+                let mut live = inner(b).fold(0, |l, t| l | self.live_state[t][0]);
+                let n = self.effects[b].len();
+                self.live_state[b][n] = live;
+                for (k, e) in self.effects[b].iter().enumerate().rev() {
+                    // A write that may not happen leaves the old value in use.
+                    live = e.used | e.maybe | if e.reload { 0 } else { live & !e.set } | if e.spill { dirty[k] } else { 0 };
+                    self.live_state[b][k] = live;
+                }
+                // The block's end comes first when something changed there.
+                let first = self.live_state[b][0];
+                changed |= first != self.seen_live[b];
+                self.seen_live[b] = first;
+            }
+        }
+    }
+    /// Note what the code since the last call does, as part of the current position in block `b`.
+    fn note(&mut self, b: usize, k: usize) {
+        if self.planned_state {
+            let live = self.live_state[b][k];
+            assert!(self.c.2.used & STATE & !live == 0, "unloaded state at {:x}", self.at);
+        }
+        let t = &mut self.c.2;
+        let e = &mut self.effects[b][k];
+        e.used |= t.used & STATE;
+        e.set |= t.set & STATE;
+        e.maybe |= t.maybe & STATE;
+        (t.used, t.set, t.maybe) = (0, 0, 0);
+    }
+    /// Go back to the state at the end of block `b`, after code for others.
+    fn resume(&mut self, b: usize) {
+        self.current = b;
+        self.pos = self.r.blocks[b].insns.len();
+        self.c.2.dirty = self.dirty[b].1;
+        self.c.2.valid = self.valid_out[b];
     }
 
     /// Forward dataflow over the kinds recorded by the first pass, starting optimistically.
@@ -446,7 +562,7 @@ impl Emit<'_> {
     // ---- structured control flow -------------------------------------------------------
 
     fn body(&mut self) {
-        self.labels = vec![Label::Exit];
+        self.labels = vec![Label::Exit, Label::Cold];
         self.arrivals.iter_mut().for_each(Vec::clear);
         self.forget_syms();
         self.tree(self.r.order[0]);
@@ -485,11 +601,24 @@ impl Emit<'_> {
     /// Leave for the address in NEXT.
     fn exit(&mut self) {
         self.hash_next(Some(self.user));
-        self.leave();
+        self.depart();
     }
     /// Go to the shared exit sequence, which uses NEXT and, unless ST says to stop, TI.
     fn leave(&mut self) {
+        self.spill_state();
         let d = self.depth(Label::Exit);
+        self.c.br(d);
+    }
+    /// The same for unusual cases, with less code here.
+    fn leave_cold(&mut self) {
+        let set = self.stored();
+        let k = self.cold.iter().position(|s| *s == set).unwrap_or_else(|| {
+            self.cold.push(set);
+            self.cold.len() - 1
+        });
+        self.c.i64(k as i64);
+        self.c.set(U);
+        let d = self.depth(Label::Cold);
         self.c.br(d);
     }
     /// Set TI to the byte offset of NEXT's slot in its half of the jump cache. Without a known
@@ -514,12 +643,138 @@ impl Emit<'_> {
         c.op(I32_SHL);
         c.set(TI);
     }
+    /// Call the region for NEXT, with its slot in TI, and go on here when the function returns.
+    /// Leaves for NEXT in the usual way if that is not possible.
+    fn call_next(&mut self) {
+        let ret = self.next;
+        self.spill_state();
+        let (cpu, jc) = (self.cpu, self.cpu + offset_of!(Cpu, jc) as u32 + jc_offset(self.user));
+        let calls = cpu + offset_of!(Cpu, calls) as u32;
+        self.c.ops(&[0x02, VOID, 0x02, VOID]);
+        self.labels.extend([Label::Plain, Label::Plain]);
+        let c = &mut self.c;
+        c.get(FUEL);
+        c.i32(1);
+        c.op(I32_SUB);
+        c.tee(FUEL);
+        c.i32(0);
+        c.op(I32_LE_S);
+        c.hint(false);
+        c.br_if(0);
+        c.i32(0);
+        c.mem(0x28, calls);
+        c.i32(MAX_CALLS);
+        c.op(I32_GE_S);
+        c.hint(false);
+        c.ops(&[0x04, VOID]);
+        // Start over with an empty stack.
+        c.i32(RETURN);
+        c.set(TI);
+        c.br(1);
+        c.op(0x0b);
+        let differs = |c: &mut Code| {
+            c.get(TI);
+            c.mem(0x29, jc);
+            c.get(NEXT);
+            c.op(I64_NE);
+            c.hint(false);
+        };
+        differs(c);
+        c.ops(&[0x04, VOID]);
+        c.get(TI);
+        c.i32(16);
+        c.op(I32_XOR);
+        c.set(TI);
+        differs(c);
+        c.br_if(1);
+        c.op(0x0b);
+        self.returns = true;
+        let expect = cpu + offset_of!(Cpu, expect) as u32;
+        let c = &mut self.c;
+        c.i32(0);
+        c.mem(0x29, expect);
+        c.set(EXPECT);
+        c.i32(0);
+        c.i64(ret as i64);
+        c.mem(0x37, expect);
+        c.i32(0);
+        c.i32(0);
+        c.mem(0x28, calls);
+        c.i32(1);
+        c.op(I32_ADD);
+        c.mem(0x36, calls);
+        c.get(TI);
+        c.mem(0x28, jc + 12);
+        c.get(FUEL);
+        c.op(I32_OR);
+        c.get(TI);
+        c.mem(0x28, jc + 8);
+        c.ops(&[0x11, 0, 0]);
+        // Everything is in memory now. Hand on whatever is not a return to here.
+        c.tee(ST);
+        c.hint(false);
+        c.ops(&[0x04, VOID]);
+        c.get(ST);
+        c.ops(&[0x0f, 0x0b]);
+        c.i32(0);
+        c.mem(0x28, calls);
+        c.tee(TI);
+        c.i32(MAX_CALLS);
+        c.op(I32_GT_S);
+        c.i32(0);
+        c.mem(0x29, cpu + offset_of!(Cpu, rip) as u32);
+        c.i64(ret as i64);
+        c.op(I64_NE);
+        c.op(I32_OR);
+        c.hint(false);
+        c.ops(&[0x04, VOID]);
+        c.i32(ST_NEXT);
+        c.ops(&[0x0f, 0x0b]);
+        c.i32(0);
+        c.get(TI);
+        c.i32(1);
+        c.op(I32_SUB);
+        c.mem(0x36, calls);
+        c.i32(0);
+        c.get(EXPECT);
+        c.mem(0x37, expect);
+        c.i32(0);
+        c.mem(0x28, cpu + offset_of!(Cpu, fuel) as u32);
+        c.set(FUEL);
+        let live = self.live_state[self.current][self.pos + 1];
+        self.load_state(live);
+        self.c.br(1);
+        self.c.op(0x0b);
+        self.labels.pop();
+        let d = self.depth(Label::Exit);
+        self.c.br(d);
+        self.c.op(0x0b);
+        self.labels.pop();
+        self.reloaded(live);
+        self.forget_syms();
+        self.set_kind(Kind::Unknown);
+    }
     fn exit_to(&mut self, va: u64) {
         self.c.i64(va as i64);
         self.c.set(NEXT);
         self.c.i32((jc_slot(va, self.user) * size_of::<JumpEnt>()) as i32);
         self.c.set(TI);
-        self.leave();
+        self.depart();
+    }
+    /// The same where that is not expected to happen.
+    fn exit_cold(&mut self, va: u64) {
+        self.c.i64(va as i64);
+        self.c.set(NEXT);
+        self.c.i32((jc_slot(va, self.user) * size_of::<JumpEnt>()) as i32);
+        self.c.set(TI);
+        self.leave_cold();
+    }
+    fn depart(&mut self) {
+        if self.calling {
+            self.call_next();
+        } else {
+            self.leave();
+        }
     }
     fn begin_if(&mut self, ty: u8) {
         self.c.ops(&[0x04, ty]);
@@ -542,9 +797,11 @@ impl Emit<'_> {
     }
 
     fn branch(&mut self, from: usize, to: Key) {
+        self.resume(from);
         let t = match self.r.target(to) {
             Some(t) if self.r.internal(from, t) => t,
-            _ => return self.exit_to(to.1),
+            Some(_) => return self.exit_to(to.1),
+            None => return self.exit_cold(to.1),
         };
         if self.r.rpo[t] <= self.r.rpo[from] {
             self.c.get(FUEL);
@@ -555,7 +812,7 @@ impl Emit<'_> {
             self.c.op(I32_GT_S);
             let d = self.depth(Label::Loop(t));
             self.c.br_if(d);
-            self.exit_to(to.1);
+            self.exit_cold(to.1);
         } else if self.r.merge[t] {
             let d = self.depth(Label::Merge(t));
             self.c.br(d);
@@ -564,7 +821,9 @@ impl Emit<'_> {
         } else {
             let known = self.after[from].clone().unwrap();
             (self.syms, self.abs, self.known_groups) = (known.syms, known.abs, known.groups);
+            self.note(from, self.pos);
             self.tree(t);
+            self.resume(from);
         }
     }
 
@@ -580,13 +839,17 @@ impl Emit<'_> {
         self.touched = false;
         self.base_depth = self.labels.len();
         self.current = b;
+        self.c.2.base = self.c.2.depth;
+        self.c.2.dirty = self.dirty[b].0;
+        self.c.2.valid = self.live_state[b][0];
         if self.r.loop_head[b] {
             self.forget_syms();
         } else if self.r.merge[b] {
             self.meet(b);
         }
         for (k, (at, i)) in blk.insns.iter().enumerate() {
-            self.leaving = blk.term == Term::Leave && k + 1 == blk.insns.len();
+            self.leaving = matches!(blk.term, Term::Leave | Term::Call(_)) && k + 1 == blk.insns.len();
+            self.calling = self.leaving && blk.term != Term::Leave;
             self.at = *at;
             self.next = at.wrapping_add(i.len as u64);
             self.live = lives[k];
@@ -598,13 +861,22 @@ impl Emit<'_> {
                 self.area = self.stack_area;
             }
             let before = self.syms;
+            self.pos = k;
             self.insn(i);
+            assert_eq!(self.c.2.depth, self.c.2.base, "blocks at {at:x}");
+            self.note(b, k);
             self.track(i, &before);
+        }
+        self.calling = false;
+        self.pos = blk.insns.len();
+        self.valid_out[b] = self.c.2.valid;
+        if !self.planned_state {
+            self.dirty[b].1 = self.c.2.dirty;
         }
         self.out_kind[b] = self.touched.then_some(self.kind);
         self.after[b] = Some(Known { syms: self.syms, abs: self.abs, groups: self.known_groups.clone() });
         match blk.term {
-            Term::Goto(a) => self.branch(b, a),
+            Term::Goto(a) | Term::Call(a) => self.branch(b, a),
             Term::Cond(c, x, y) => {
                 let k = self.kind;
                 self.cond(c);
@@ -628,6 +900,7 @@ impl Emit<'_> {
                 self.begin_if(VOID);
                 self.branch(b, k);
                 self.begin_else();
+                self.resume(b);
                 self.exit();
                 self.end_if();
             }
@@ -642,6 +915,7 @@ impl Emit<'_> {
                     self.branch(b, t);
                     self.end_if();
                 }
+                self.resume(b);
                 self.exit();
             }
             Term::Enter => {
@@ -658,26 +932,35 @@ impl Emit<'_> {
             }
             Term::Leave => {}
         }
+        self.note(b, blk.insns.len());
     }
 
     // ---- guest state -------------------------------------------------------------------
 
-    fn load_state(&mut self) {
-        for r in (0..16).filter(|r| self.used_r >> r & 1 != 0) {
+    /// Load the given state from memory.
+    fn load_state(&mut self, set: u64) {
+        self.c.2.off = true;
+        for r in (0..16).filter(|r| set >> (R + r) & 1 != 0) {
             self.c.i32(0);
             self.c.mem(0x29, self.cpu + offset_of!(Cpu, regs) as u32 + r * 8);
             self.c.set(R + r);
         }
-        for x in (0..16).filter(|x| self.used_x >> x & 1 != 0) {
+        for x in (0..16).filter(|x| set >> (X + x) & 1 != 0) {
             self.c.i32(0);
             self.c.simd_mem(0, self.cpu + offset_of!(Cpu, xmm) as u32 + x * 16);
             self.c.set(X + x);
         }
-        for (l, op, off) in self.cc_fields() {
+        for (l, op, off) in self.cc_fields().into_iter().filter(|f| set >> f.0 & 1 != 0) {
             self.c.i32(0);
             self.c.mem(op, self.cpu + off);
             self.c.set(l);
         }
+        self.c.2.off = false;
+    }
+    /// All state is in memory again, and what is needed of it in locals.
+    fn reloaded(&mut self, live: u64) {
+        self.effects[self.current][self.pos].reload = true;
+        (self.c.2.dirty, self.c.2.valid) = (0, live);
     }
     fn cc_fields(&self) -> [(u32, u8, u32); 3] {
         [
@@ -686,27 +969,56 @@ impl Emit<'_> {
             (OP, 0x28, offset_of!(Cpu, cc_op) as u32),
         ]
     }
+    /// The state to store when leaving from here.
+    fn stored(&mut self) -> u64 {
+        self.effects[self.current][self.pos].spill = true;
+        let set = self.c.2.dirty & STATE;
+        assert!(!self.planned_state || set & !self.c.2.valid == 0, "stale state at {:x}: {:x}", self.at, set & !self.c.2.valid);
+        set
+    }
+    /// Bring the state in memory up to date.
     fn spill_state(&mut self) {
-        for r in (0..16).filter(|r| self.mod_r >> r & 1 != 0) {
+        let set = self.stored();
+        self.store_state(set);
+    }
+    fn store_state(&mut self, set: u64) {
+        self.c.2.off = true;
+        for r in (0..16).filter(|r| set >> (R + r) & 1 != 0) {
             self.c.i32(0);
             self.c.get(R + r);
             self.c.mem(0x37, self.cpu + offset_of!(Cpu, regs) as u32 + r * 8);
         }
-        for x in (0..16).filter(|x| self.mod_x >> x & 1 != 0) {
+        for x in (0..16).filter(|x| set >> (X + x) & 1 != 0) {
             self.c.i32(0);
             self.c.get(X + x);
             self.c.simd_mem(11, self.cpu + offset_of!(Cpu, xmm) as u32 + x * 16);
         }
-        for (l, op, off) in self.cc_fields() {
+        for (l, op, off) in self.cc_fields().into_iter().filter(|f| set >> f.0 & 1 != 0) {
             self.c.i32(0);
             self.c.get(l);
             self.c.mem(op + 0xe, self.cpu + off);
         }
+        self.c.2.off = false;
     }
 
     fn exit_sequence(&mut self) {
-        self.spill_state();
         let cpu = self.cpu;
+        if self.returns {
+            let c = &mut self.c;
+            c.get(TI);
+            c.i32(RETURN);
+            c.op(I32_EQ);
+            c.hint(true);
+            c.ops(&[0x04, VOID]);
+            c.i32(0);
+            c.get(NEXT);
+            c.mem(0x37, cpu + offset_of!(Cpu, rip) as u32);
+            c.i32(0);
+            c.get(FUEL);
+            c.mem(0x36, cpu + offset_of!(Cpu, fuel) as u32);
+            c.i32(ST_NEXT);
+            c.ops(&[0x0f, 0x0b]);
+        }
         let table = cpu
             + offset_of!(Cpu, jc) as u32
             + jc_offset(self.user);
@@ -812,7 +1124,11 @@ impl Emit<'_> {
         self.c.op(0x0f);
         if !leave {
             self.end_if();
-            self.load_state();
+            let live = self.live_state[self.current][self.pos + 1];
+            self.load_state(live);
+            if self.c.2.depth == self.c.2.base {
+                self.reloaded(live);
+            }
             self.forget_syms();
         }
     }
@@ -823,23 +1139,16 @@ impl Emit<'_> {
     }
 
     fn use_r(&mut self, r: u8) -> u32 {
-        self.used_r |= 1 << r;
         R + r as u32
     }
     fn def_r(&mut self, r: u8) -> u32 {
         self.syms[r as usize] = self.fresh();
-        // A modified register is also loaded, since the exit path writes it unconditionally.
-        self.used_r |= 1 << r;
-        self.mod_r |= 1 << r;
         R + r as u32
     }
     fn xget(&mut self, x: u8) {
-        self.used_x |= 1 << x;
         self.c.get(X + x as u32);
     }
     fn xset(&mut self, x: u8) {
-        self.used_x |= 1 << x;
-        self.mod_x |= 1 << x;
         self.c.set(X + x as u32);
     }
 
@@ -1154,7 +1463,7 @@ impl Emit<'_> {
         self.c.set(NEXT);
         self.c.i32(ST_FAULT);
         self.c.set(ST);
-        self.leave();
+        self.leave_cold();
     }
 
     fn load_op(&mut self, size: u32, off: u32) {
@@ -1283,7 +1592,7 @@ impl Emit<'_> {
         self.c.set(NEXT);
         self.c.i32(ST_MISS);
         self.c.set(ST);
-        self.leave();
+        self.leave_cold();
         self.end_if();
         self.end_if();
         Some((local, ram.wrapping_add(d as u32)))
@@ -1893,7 +2202,21 @@ impl Emit<'_> {
             0xc2 | 0xc3 => {
                 self.pop(NEXT, i.imm);
                 if self.leaving {
-                    self.exit();
+                    self.returns = true;
+                    self.field(0x29, offset_of!(Cpu, expect));
+                    self.c.get(NEXT);
+                    self.c.op(I64_EQ);
+                    self.field(0x28, offset_of!(Cpu, calls));
+                    self.c.i32(MAX_CALLS);
+                    self.c.op(I32_GT_S);
+                    self.c.op(I32_OR);
+                    self.likely(VOID);
+                    self.c.i32(RETURN);
+                    self.c.set(TI);
+                    self.begin_else();
+                    self.hash_next(Some(self.user));
+                    self.end_if();
+                    self.leave();
                 }
             }
             0xfa | 0xfb if !self.user => {
@@ -2797,7 +3120,7 @@ impl Emit<'_> {
     }
     fn shuffle(&mut self, m: [u8; 16]) {
         self.c.simd(13);
-        self.c.ops(&m);
+        self.c.bytes(&m);
     }
     fn words(w: [u8; 4]) -> [u8; 16] {
         std::array::from_fn(|k| w[k / 4] * 4 + k as u8 % 4)
@@ -2863,14 +3186,14 @@ impl Emit<'_> {
                     self.xget(r);
                     self.c.get(A);
                     self.c.simd(30);
-                    self.c.op((op == 0x16) as u8);
+                    self.c.bytes(&[(op == 0x16) as u8]);
                 }
                 self.xset(r);
             }
             0x13 | 0x17 if !i.rm_is_reg => {
                 self.xget(r);
                 self.c.simd(29);
-                self.c.op((op == 0x17) as u8);
+                self.c.bytes(&[(op == 0x17) as u8]);
                 self.c.set(A);
                 self.ea(i);
                 self.store(8, A);
@@ -3221,7 +3544,7 @@ impl Emit<'_> {
             0xc5 if i.p66 && i.rm_is_reg => {
                 self.xget(i.rm);
                 self.c.simd(25);
-                self.c.op(i.imm as u8 & 7);
+                self.c.bytes(&[i.imm as u8 & 7]);
                 self.c.op(I64_EXT_U);
                 self.rset(i, r, 8);
             }
@@ -3232,7 +3555,7 @@ impl Emit<'_> {
                 self.c.get(A);
                 self.c.op(I32_WRAP);
                 self.c.simd(26);
-                self.c.op(i.imm as u8 & 7);
+                self.c.bytes(&[i.imm as u8 & 7]);
                 self.xset(r);
             }
             0xf4 if i.p66 => {
@@ -3354,17 +3677,17 @@ impl Emit<'_> {
                     self.c.op(I32_WRAP);
                 }
                 self.c.simd(if n == 8 { 30 } else { 28 });
-                self.c.op(i.imm as u8 & if n == 8 { 1 } else { 3 });
+                self.c.bytes(&[i.imm as u8 & if n == 8 { 1 } else { 3 }]);
                 self.xset(r);
             }
             0x316 if i.rm_is_reg => {
                 self.xget(r);
                 if i.osz == 8 {
                     self.c.simd(29);
-                    self.c.op(i.imm as u8 & 1);
+                    self.c.bytes(&[i.imm as u8 & 1]);
                 } else {
                     self.c.simd(27);
-                    self.c.op(i.imm as u8 & 3);
+                    self.c.bytes(&[i.imm as u8 & 3]);
                     self.c.op(I64_EXT_U);
                 }
                 self.rset(i, i.rm, 8);
