@@ -118,10 +118,9 @@ pub struct Cpu {
     /// Forget all loaded modules.
     pub discard: Option<fn()>,
     pub fuel: i32,
-    /// Compiled calls that wait for their function to return. More than `MAX_CALLS`: none of
-    /// them may go on, since code or mappings have changed.
+    /// Compiled calls that wait for their function to return.
     pub calls: i32,
-    /// Where the last of them goes on.
+    /// Where the last of them goes on. No address if code or mappings have changed since.
     pub expect: u64,
     /// See `find_areas`; unused ones are empty.
     pub areas: [crate::mmu::Area; crate::mmu::AREAS],

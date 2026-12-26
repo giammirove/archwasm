@@ -75,7 +75,7 @@ const T: u32 = 23;
 const NEXT: u32 = 24;
 /// Compiled calls that may be open at once: each takes a frame on the wasm stack.
 const MAX_CALLS: i32 = 100;
-/// In TI: return to the compiled call instead of looking up NEXT.
+/// In TI: go back to the dispatcher instead of looking up NEXT, to start with an empty stack.
 const RETURN: i32 = -1;
 const U: u32 = 25;
 const OP: u32 = 26;
@@ -97,9 +97,11 @@ const GROUP_LOCALS: usize = 6;
 const GROUP_SPAN: i64 = 32;
 /// The same in the kernel's fixed areas, where page boundaries do not matter; less than a page.
 const AREA_SPAN: i64 = 2048;
-const LOCALS: &[(u32, u8)] = &[(25, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32), (1, I64)];
+const LOCALS: &[(u32, u8)] = &[(25, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32), (1, I64), (1, I32)];
 /// `cpu.expect` as it was before a call.
 const EXPECT: u32 = G + GROUP_LOCALS as u32;
+/// Open calls including the one being made.
+const COUNT: u32 = EXPECT + 1;
 
 const IMPORTS: &[(&str, &[u8], &[u8])] = &[
     ("jit_ld", &[I64, I32], &[I64]),
@@ -663,8 +665,11 @@ impl Emit<'_> {
         c.br_if(0);
         c.i32(0);
         c.mem(0x28, calls);
+        c.i32(1);
+        c.op(I32_ADD);
+        c.tee(COUNT);
         c.i32(MAX_CALLS);
-        c.op(I32_GE_S);
+        c.op(I32_GT_S);
         c.hint(false);
         c.ops(&[0x04, VOID]);
         // Start over with an empty stack.
@@ -676,7 +681,7 @@ impl Emit<'_> {
             c.get(TI);
             c.mem(0x29, jc);
             c.get(NEXT);
-            c.op(I64_NE);
+            c.ops(&[I64_SUB, I64_EQZ, I32_EQZ]);
             c.hint(false);
         };
         differs(c);
@@ -698,10 +703,7 @@ impl Emit<'_> {
         c.i64(ret as i64);
         c.mem(0x37, expect);
         c.i32(0);
-        c.i32(0);
-        c.mem(0x28, calls);
-        c.i32(1);
-        c.op(I32_ADD);
+        c.get(COUNT);
         c.mem(0x36, calls);
         c.get(TI);
         c.mem(0x28, jc + 12);
@@ -710,37 +712,27 @@ impl Emit<'_> {
         c.get(TI);
         c.mem(0x28, jc + 8);
         c.ops(&[0x11, 0, 0]);
-        // Everything is in memory now. Hand on whatever is not a return to here.
-        c.tee(ST);
-        c.hint(false);
-        c.ops(&[0x04, VOID]);
-        c.get(ST);
-        c.ops(&[0x0f, 0x0b]);
-        c.i32(0);
-        c.mem(0x28, calls);
+        // A return to the expected address, which is this one, hands back the fuel. Pass on
+        // anything else: all state is in memory.
         c.tee(TI);
-        c.i32(MAX_CALLS);
-        c.op(I32_GT_S);
         c.i32(0);
-        c.mem(0x29, cpu + offset_of!(Cpu, rip) as u32);
-        c.i64(ret as i64);
-        c.op(I64_NE);
-        c.op(I32_OR);
+        c.op(I32_GE_S);
         c.hint(false);
         c.ops(&[0x04, VOID]);
-        c.i32(ST_NEXT);
-        c.ops(&[0x0f, 0x0b]);
-        c.i32(0);
         c.get(TI);
+        c.ops(&[0x0f, 0x0b]);
+        c.get(TI);
+        c.i32(-1);
+        c.op(I32_XOR);
+        c.set(FUEL);
+        c.i32(0);
+        c.get(COUNT);
         c.i32(1);
         c.op(I32_SUB);
         c.mem(0x36, calls);
         c.i32(0);
         c.get(EXPECT);
         c.mem(0x37, expect);
-        c.i32(0);
-        c.mem(0x28, cpu + offset_of!(Cpu, fuel) as u32);
-        c.set(FUEL);
         let live = self.live_state[self.current][self.pos + 1];
         self.load_state(live);
         self.c.br(1);
@@ -1008,7 +1000,7 @@ impl Emit<'_> {
             c.get(TI);
             c.i32(RETURN);
             c.op(I32_EQ);
-            c.hint(true);
+            c.hint(false);
             c.ops(&[0x04, VOID]);
             c.i32(0);
             c.get(NEXT);
@@ -1044,9 +1036,10 @@ impl Emit<'_> {
         c.tee(FUEL);
         c.i32(0);
         c.op(I32_GT_S);
+        c.hint(true);
+        c.ops(&[0x04, VOID]);
         c.get(ST);
         c.op(I32_EQZ);
-        c.op(I32_AND);
         c.hint(true);
         c.ops(&[0x04, VOID]);
         for way in 0..2 {
@@ -1064,18 +1057,18 @@ impl Emit<'_> {
                 }
                 c.mem(op, table.unwrap_or(0) + off);
             };
-            c.get(NEXT);
             entry(c, 0x29, 0);
-            c.op(I64_EQ);
+            c.get(NEXT);
+            c.ops(&[I64_SUB, I64_EQZ]);
             c.hint(way == 0);
             c.ops(&[0x04, VOID]);
-            c.get(FUEL);
             entry(c, 0x28, 12);
+            c.get(FUEL);
             c.op(I32_OR);
             entry(c, 0x28, 8);
             c.ops(&[0x13, 0, 0, 0x0b]);
         }
-        c.op(0x0b);
+        c.ops(&[0x0b, 0x0b]);
     }
 
     /// Run one instruction in the interpreter with architectural state in memory.
@@ -2202,17 +2195,17 @@ impl Emit<'_> {
             0xc2 | 0xc3 => {
                 self.pop(NEXT, i.imm);
                 if self.leaving {
-                    self.returns = true;
+                    // Subtracting, since V8 would read memory twice for a comparison.
                     self.field(0x29, offset_of!(Cpu, expect));
                     self.c.get(NEXT);
-                    self.c.op(I64_EQ);
-                    self.field(0x28, offset_of!(Cpu, calls));
-                    self.c.i32(MAX_CALLS);
-                    self.c.op(I32_GT_S);
-                    self.c.op(I32_OR);
+                    self.c.ops(&[I64_SUB, I64_EQZ]);
                     self.likely(VOID);
-                    self.c.i32(RETURN);
-                    self.c.set(TI);
+                    self.spill_state();
+                    // All bits of the fuel inverted: negative, unlike any status.
+                    self.c.get(FUEL);
+                    self.c.i32(-1);
+                    self.c.op(I32_XOR);
+                    self.c.op(0x0f);
                     self.begin_else();
                     self.hash_next(Some(self.user));
                     self.end_if();
