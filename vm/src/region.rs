@@ -17,6 +17,13 @@ const INLINE_KERNEL: u32 = 2;
 
 /// Destinations of an indirect jump that can stay in the region.
 pub const WAYS: usize = 16;
+/// Limits on instructions, blocks, inlined calls and jump targets. More of everything makes the
+/// kernel slightly faster but tripled the code generated while it starts, and the time for that.
+/// It pays where all system calls come in: a simple one then stays in one region.
+const LIMITS: (usize, usize, u32, usize) = (MAX_INSNS, MAX_BLOCKS, INLINE_KERNEL, WAYS);
+const LIMITS_SYSCALL: (usize, usize, u32, usize) = (1400, 320, 4, 4);
+/// Longest jump table looked at.
+const TABLE: u64 = 600;
 
 /// What the interpreter has seen of the code, by physical address.
 #[derive(Default)]
@@ -81,6 +88,8 @@ pub struct Region {
     /// Addresses where the region can be entered, by entry number. Besides the start these are
     /// return addresses, so that a function is not compiled again from each of its calls on.
     pub entries: Vec<u64>,
+    /// Physical addresses of jump table targets left out, each with that of the jump.
+    pub cuts: Vec<(u64, u64)>,
 }
 
 impl Block {
@@ -137,6 +146,7 @@ struct Finder<'a> {
     code: HashMap<u64, Insn>,
     history: &'a History,
     max_depth: u32,
+    max_ways: usize,
 }
 
 impl Finder<'_> {
@@ -172,8 +182,27 @@ impl Finder<'_> {
         let mut seen = self.history.jumps.get(&pa)?.clone();
         seen.sort_by_key(|s| std::cmp::Reverse(s.1));
         let mut to = [0; WAYS];
-        to.iter_mut().zip(seen).for_each(|(t, s)| *t = s.0);
+        to.iter_mut().take(self.max_ways).zip(seen).for_each(|(t, s)| *t = s.0);
         Some(Term::Switch(at.0, to))
+    }
+
+    /// The targets in the jump table used at `at`, except for the `known` ones.
+    fn table_cuts(&mut self, at: u64, i: &Insn, known: &[u64; WAYS], cuts: &mut Vec<(u64, u64)>) {
+        if i.base != NOREG || i.index == NOREG || i.scale != 3 || i.seg != SEG_NONE || i.addr32 {
+            return;
+        }
+        let Some(site) = self.phys(at) else { return };
+        for k in 0..TABLE {
+            let entry = (i.disp as u64).wrapping_add(k * 8);
+            let cr2 = self.c.cr2;
+            let to = self.c.ld(entry, 8);
+            self.c.cr2 = cr2;
+            // The end of the table is not known, but what follows rarely points close by.
+            let Some(to) = to.ok().filter(|to| to.abs_diff(at) < 1 << 14) else { break };
+            if !known.contains(&to) {
+                cuts.extend(self.phys(to).map(|pa| (pa, site)));
+            }
+        }
     }
 
     /// Current value of the pointer an indirect jump or call reads from a fixed address,
@@ -264,7 +293,9 @@ fn is_plain_jump(i: &Insn) -> bool {
 /// Collect the code reachable from `entry`, leaving out branches that have not been taken so far:
 /// most are error paths, and compact code matters more than anything else in the kernel.
 pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
-    let max_depth = if c.user() { INLINE_USER } else { INLINE_KERNEL };
+    let limits = if !c.user() && entry == c.lstar { LIMITS_SYSCALL } else { LIMITS };
+    let (max_insns, max_blocks, max_depth, max_ways) = limits;
+    let max_depth = if c.user() { INLINE_USER } else { max_depth };
     let mut f = Finder {
         c,
         pages: vec![],
@@ -273,21 +304,23 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
         code: HashMap::new(),
         history,
         max_depth,
+        max_ways,
     };
     let mut leaders: BTreeMap<Key, ()> = BTreeMap::new();
     let mut seen: HashSet<Key> = HashSet::new();
     let mut terms: HashMap<Key, Term> = HashMap::new();
     let mut entries = vec![(0, entry)];
+    let mut cuts = vec![];
     // One queue per inline depth: outer code gets the size budget first.
     let mut work: Vec<VecDeque<Key>> = vec![VecDeque::new(); max_depth as usize + 1];
     work[0].push_back((0, entry));
     while let Some(start) = work.iter_mut().find_map(|q| q.pop_front()) {
-        if leaders.contains_key(&start) || leaders.len() >= MAX_BLOCKS {
+        if leaders.contains_key(&start) || leaders.len() >= max_blocks {
             continue;
         }
         leaders.insert(start, ());
         let mut at = start;
-        while seen.len() < MAX_INSNS && !seen.contains(&at) {
+        while seen.len() < max_insns && !seen.contains(&at) {
             let Some(i) = f.fetch(at.1) else { break };
             seen.insert(at);
             if let Some(t) = f.term(at, &i) {
@@ -299,6 +332,9 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
                     Term::Cond(_, a, b) => (f.has_run(a.1), f.has_run(b.1)),
                     _ => (true, true),
                 };
+                if let Term::Switch(_, known) = t {
+                    f.table_cuts(at.1, &i, &known, &mut cuts);
+                }
                 let mut push = |k: Key| work[f.ctxs[k.0 as usize].depth as usize].push_back(k);
                 match t {
                     Term::Goto(a) | Term::Expect(a) => push(a),
@@ -363,6 +399,7 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
         index,
         pages: f.pages,
         entries: vec![],
+        cuts,
     };
     loop {
         if entries.len() == 1 {

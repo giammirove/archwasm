@@ -40,6 +40,9 @@ struct Slot {
 /// Interpreted executions of a block before it is compiled.
 const HOT: u32 = 40;
 const FUEL: i32 = 5000;
+/// How often a region may be compiled again to include targets of a jump table that became hot
+/// later, such as system calls. For ordinary branches this only made more code.
+const AGAIN: u32 = 32;
 
 /// Regions that share a wasm module. Every module costs the browser time and address space
 /// beyond its code (Firefox runs out after some 12,000), so regions wait for company, but not
@@ -63,6 +66,9 @@ struct Pending {
     keep: Vec<Box<Insn>>,
     /// Physical address and RIP of every entry.
     entries: Vec<(u64, u64)>,
+    cuts: Vec<(u64, u64)>,
+    /// An earlier version of the region is to be dropped.
+    again: bool,
 }
 
 struct Compiled {
@@ -91,6 +97,10 @@ pub struct BlockCache {
     regions: HashMap<RegionKey, Vec<(std::rc::Rc<Compiled>, u32)>, BuildHasherDefault<FastHash>>,
     pending: Vec<Pending>,
     history: crate::region::History,
+    /// Regions by the jump table targets they left out, with the address of the jump, and how
+    /// often each was compiled again.
+    cuts: HashMap<u64, Vec<(RegionKey, u64)>>,
+    again: HashMap<RegionKey, u32>,
     /// Bytes and modules loaded since the cache was last emptied.
     loaded: (u64, u32),
     pub stats: Stats,
@@ -107,6 +117,8 @@ impl BlockCache {
             regions: HashMap::default(),
             pending: Vec::new(),
             history: Default::default(),
+            cuts: HashMap::new(),
+            again: HashMap::new(),
             loaded: (0, 0),
             stats: Stats::default(),
             last_status: 0,
@@ -279,6 +291,21 @@ impl Cpu {
             return;
         }
         let rip = self.rip;
+        for (key, site) in cache.cuts.remove(&pa).unwrap_or_default() {
+            if let Some(seen) = cache.history.jumps.get_mut(&site) {
+                // The most recent target comes first.
+                let top = seen.iter().map(|s| s.1).max().unwrap_or(0) + 1;
+                seen.retain(|s| s.0 != rip);
+                seen.push((rip, top));
+            }
+            let n = cache.again.entry(key).or_default();
+            if *n < AGAIN && key.2 == user && !cache.pending.iter().any(|p| p.key == key) {
+                *n += 1;
+                if self.fetch_pa(key.1).is_ok_and(|pa| pa == key.0) {
+                    self.compile_entry(cache, key, true);
+                }
+            }
+        }
         let key = (pa, rip, user);
         if let Some(p) = cache.pending.iter_mut().find(|p| p.key.2 == user && p.covers.contains(&rip)) {
             p.hits += 1;
@@ -287,6 +314,11 @@ impl Cpu {
             }
             return;
         }
+        self.compile_entry(cache, key, false);
+    }
+
+    fn compile_entry(&mut self, cache: &mut BlockCache, key: RegionKey, again: bool) {
+        let (pa, rip, user) = key;
         let t0 = self.bus.now_ns();
         let Some(r) = crate::region::discover(self, rip, &cache.history) else { return };
         let mut fresh = false;
@@ -320,6 +352,8 @@ impl Cpu {
             entries,
             pages: r.pages,
             keep: out.keep,
+            cuts: r.cuts,
+            again,
         });
         cache.stats.compile_ns += self.bus.now_ns() - t0;
         if cache.pending.len() >= BATCH {
@@ -342,6 +376,8 @@ impl Cpu {
             // use soon gets hot again.
             cache.regions.clear();
             cache.pending.clear();
+            cache.cuts.clear();
+            cache.again.clear();
             cache.loaded = (0, 0);
             cache.stats.discards += 1;
             self.flush_regions(true, true);
@@ -353,6 +389,19 @@ impl Cpu {
         cache.stats.modules += 1;
         cache.stats.wasm_bytes += wasm.len() as u64;
         for (p, func) in cache.pending.drain(..).zip(first..) {
+            if p.again {
+                let old = cache.regions.get(&p.key).and_then(|l| l.iter().rev().find(|e| e.1 == 0)).map(|e| e.0.clone());
+                if let Some(old) = old {
+                    cache.regions.values_mut().for_each(|l| l.retain(|e| !std::rc::Rc::ptr_eq(&e.0, &old)));
+                    self.flush_regions(!p.key.2, p.key.2);
+                }
+            }
+            for (pa, site) in p.cuts {
+                let l = cache.cuts.entry(pa).or_default();
+                if !l.contains(&(p.key, site)) {
+                    l.push((p.key, site));
+                }
+            }
             let r = std::rc::Rc::new(Compiled { func, pages: p.pages, _keep: p.keep });
             for (n, (pa, rip)) in p.entries.into_iter().enumerate() {
                 let list = cache.regions.entry((pa, rip, p.key.2)).or_default();

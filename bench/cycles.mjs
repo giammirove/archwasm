@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Processor cycles and instructions per kernel operation, which unlike times do not depend on
+// Processor cycles and instructions per kernel operation on the main thread, which unlike times do not depend on
 // the clock speed. Needs perf. Usage: CORE=core.wasm node bench/cycles.mjs [NAME...]
 // /bench/kernel is linked with musl, as in the comparison with unkernel: starting a static glibc
 // program costs 136,000 more instructions, for sorting its exception tables.
@@ -27,7 +27,7 @@ const run = async (cmd) => { out = ''; m.input(Buffer.from(`${cmd}; echo FINI""S
 await run('stty -echo; bind "set enable-bracketed-paste off"; PS1=; mount -t proc proc /proc; cd /');
 for (const n of names) {
   for (let k = 0; k < 3; k++) await run(`/bench/kernel ${n}`); // let the browser optimise the code
-  const p = spawn('perf', ['stat', '-x,', '-e', 'cpu_core/cycles/u,cpu_core/instructions/u,cpu_core/L1-icache-load-misses/u', '-p', String(process.pid)], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const p = spawn('perf', ['stat', '-x,', '-e', 'cpu_core/cycles/u,cpu_core/instructions/u,cpu_core/L1-icache-load-misses/u', '-t', String(process.pid)], { stdio: ['ignore', 'ignore', 'pipe'] });
   let e = ''; p.stderr.on('data', (d) => e += d);
   await new Promise((r) => setTimeout(r, 300));
   await run(`/bench/kernel ${n} ${more[n]}`);
