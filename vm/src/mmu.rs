@@ -152,37 +152,25 @@ pub struct Area {
     pub pa: u64,
     pub bytes: u64,
 }
-pub const AREAS: usize = 3;
-const AREA_BASES: [u64; AREAS] = [0xffff_8880_0000_0000, 0xffff_ffff_8000_0000, 0xffff_ea00_0000_0000];
+pub const AREAS: usize = 2;
+const AREA_BASES: [u64; AREAS] = [0xffff_8880_0000_0000, 0xffff_ffff_8000_0000];
 pub const IMAGE: usize = 1;
 const IMAGE_SIZE: u64 = 512 << 20;
-/// Bytes per page descriptor.
-const DESCRIPTOR: u64 = 64;
 
 impl Cpu {
     /// See whether the kernel has set up its fixed mappings in the usual places. Compiled kernel
     /// code then reaches memory in them without the TLB.
     pub fn find_areas(&mut self) {
-        if self.areas[2].bytes != 0 || self.user() || self.rip < AREA_BASES[IMAGE] {
+        if self.areas[0].bytes != 0 || self.user() || self.rip < AREA_BASES[IMAGE] {
             return;
         }
         let size = self.mem.size;
-        if self.areas[0].bytes == 0 {
-            if ![0, size - PAGE].into_iter().all(|pa| self.maps_to(AREA_BASES[0] + pa) == Some(pa)) {
-                return;
-            }
-            self.areas[0] = Area { va: AREA_BASES[0], pa: 0, bytes: size };
-            if self.maps_to(self.rip) == Some(self.rip - AREA_BASES[IMAGE]) {
-                self.areas[IMAGE] = Area { va: AREA_BASES[IMAGE], pa: 0, bytes: size.min(IMAGE_SIZE) };
-            }
+        if ![0, size - PAGE].into_iter().all(|pa| self.maps_to(AREA_BASES[0] + pa) == Some(pa)) {
+            return;
         }
-        // The page descriptors come later. They are mapped by large pages.
-        let bytes = size / PAGE * DESCRIPTOR;
-        if let Some(pa) = self.maps_to(AREA_BASES[2]) {
-            let mut at = (0..bytes).step_by(2 << 20).chain([bytes - PAGE]);
-            if pa + bytes <= size && at.all(|o| self.maps_to(AREA_BASES[2] + o) == Some(pa + o)) {
-                self.areas[2] = Area { va: AREA_BASES[2], pa, bytes };
-            }
+        self.areas[0] = Area { va: AREA_BASES[0], pa: 0, bytes: size };
+        if self.maps_to(self.rip) == Some(self.rip - AREA_BASES[IMAGE]) {
+            self.areas[IMAGE] = Area { va: AREA_BASES[IMAGE], pa: 0, bytes: size.min(IMAGE_SIZE) };
         }
     }
     fn maps_to(&mut self, va: u64) -> Option<u64> {
@@ -196,7 +184,6 @@ impl Cpu {
         match va {
             0xffff_8880_0000_0000..0xffff_c880_0000_0000 => 0,
             0xffff_ffff_8000_0000..0xffff_ffff_a000_0000 => IMAGE,
-            0xffff_ea00_0000_0000..0xffff_eb00_0000_0000 => 2,
             _ => AREAS,
         }
     }
@@ -215,8 +202,11 @@ impl Cpu {
             let pa = area.pa + (va - area.va);
             (pa, pa + span - 1)
         } else {
-            let cr2 = self.cr2;
             let acc = if write { WR } else { RD };
+            if let Some(p) = self.tlb_hit(va, span, acc) {
+                return p as u64;
+            }
+            let cr2 = self.cr2;
             let first = self.translate(va, acc);
             let end = match first {
                 Ok(pa) if va / PAGE == last / PAGE => Ok(pa + span - 1),
