@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Count the guest instructions a command runs, by kernel function.
 Usage: count.py 'COMMAND' [OPERATIONS] [VMLINUX]   (needs `cargo build --release -p vm --example native --features profile`)"""
-import bisect, collections, os, re, subprocess, sys, threading, time
+import atexit, bisect, collections, os, re, subprocess, sys, threading, time
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 cmd, ops = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1
 kernel = sys.argv[3] if len(sys.argv) > 3 else f'{root}/build/kernel/vmlinux'
 p = subprocess.Popen([f'{root}/target/release/examples/native', kernel, f'{root}/build/bench.ext4', 'console=ttyS0 root=/dev/vda rw norandmaps virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 quiet init=/bin/bash', '1024'],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+atexit.register(p.kill)
 out, err = bytearray(), bytearray()
 def pump(f, b):
     while d := os.read(f.fileno(), 65536): b.extend(d)
