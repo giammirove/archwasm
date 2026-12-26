@@ -89,8 +89,44 @@ pub struct Stats {
     pub interpreted_blocks: u64,
 }
 
+/// The jump cache entries of one address space, to be put back when it runs again: switching
+/// clears the user half, since page tables may have changed meanwhile.
+#[derive(Default)]
+struct Space {
+    cr3: u64,
+    /// Virtual and physical address and generation of the pages the entries depend on.
+    pages: Vec<(u64, u64, u32)>,
+    /// RIP, function, entry, and a bit for each page.
+    jumps: Vec<(u64, u32, u32, u64)>,
+}
+impl Space {
+    fn add(&mut self, rip: u64, func: u32, entry: u32, pages: &[(u64, u64, u32)]) {
+        let mut mask = 0;
+        for p in pages {
+            let k = self.pages.iter().position(|q| q == p).unwrap_or(self.pages.len());
+            if k == 64 {
+                return;
+            }
+            if k == self.pages.len() {
+                self.pages.push(*p);
+            }
+            mask |= 1 << k;
+        }
+        if self.jumps.len() < MAX_JUMPS && !self.jumps.iter().any(|j| j.0 == rip && j.1 == func) {
+            self.jumps.push((rip, func, entry, mask));
+        }
+    }
+}
+const SPACES: usize = 8;
+const MAX_JUMPS: usize = 512;
+
 pub struct BlockCache {
+    /// Most recently used first; the first is the current one since `epoch`.
+    spaces: Vec<Space>,
+    epoch: u32,
     slots: Vec<Option<Slot>>,
+    /// Heat of blocks that lost their slot to another, by address and page generation.
+    evicted: HashMap<(u64, u32), u32>,
     /// Compiled regions by entry physical address, RIP and privilege. Several versions can
     /// coexist when the same entry has been seen with different code behind it.
     /// Each comes with the entry's number.
@@ -114,6 +150,9 @@ impl BlockCache {
     pub fn new() -> Self {
         BlockCache {
             slots: (0..CACHE).map(|_| None).collect(),
+            spaces: Vec::new(),
+            epoch: 0,
+            evicted: HashMap::new(),
             regions: HashMap::default(),
             pending: Vec::new(),
             history: Default::default(),
@@ -232,7 +271,13 @@ impl Cpu {
                 self.tlb.flush_writes();
             }
             cache.history.ran.insert(pa);
-            *slot = Some(Slot { pa, gen, heat: 0, code });
+            // Blocks that keep evicting each other must get hot all the same.
+            let heat = cache.evicted.remove(&(pa, gen)).unwrap_or(0);
+            if let Some(old) = slot.replace(Slot { pa, gen, heat, code }) {
+                if old.heat != 0 && old.pa != pa {
+                    cache.evicted.insert((old.pa, old.gen), old.heat);
+                }
+            }
         }
         let slot = slot.as_mut().unwrap();
         slot.heat += !compiled as u32;
@@ -375,6 +420,7 @@ impl Cpu {
             // Nothing refers to compiled code here except these tables. Whatever is still in
             // use soon gets hot again.
             cache.regions.clear();
+            cache.spaces.clear();
             cache.pending.clear();
             cache.cuts.clear();
             cache.again.clear();
@@ -393,6 +439,7 @@ impl Cpu {
                 let old = cache.regions.get(&p.key).and_then(|l| l.iter().rev().find(|e| e.1 == 0)).map(|e| e.0.clone());
                 if let Some(old) = old {
                     cache.regions.values_mut().for_each(|l| l.retain(|e| !std::rc::Rc::ptr_eq(&e.0, &old)));
+                    cache.spaces.clear();
                     self.flush_regions(!p.key.2, p.key.2);
                 }
             }
@@ -430,7 +477,7 @@ impl Cpu {
     }
 
     /// Find a compiled region for the current RIP whose code is still mapped and unchanged.
-    fn find_region(&mut self, cache: &BlockCache) -> Option<(u32, u32)> {
+    fn find_region(&mut self, cache: &mut BlockCache) -> Option<(u32, u32)> {
         let (rip, user) = (self.rip, self.user());
         let k = jc_slot(rip, user);
         let set = self.jc.half(user);
@@ -440,6 +487,15 @@ impl Cpu {
             }
         }
         let pa = self.fetch_pa(rip).ok()?;
+        if user && (cache.epoch != self.jc_epoch || cache.spaces.first().is_none_or(|s| s.cr3 != self.cr3)) {
+            self.restore_jumps(cache);
+            let set = self.jc.half(true);
+            for e in [set[k], set[k ^ 1]] {
+                if e.rip == rip {
+                    return Some((e.func, e.entry));
+                }
+            }
+        }
         helpers::event(5);
         let list = cache.regions.get(&(pa, rip, user))?;
         helpers::event(6);
@@ -452,7 +508,49 @@ impl Cpu {
                 })
         })?;
         self.cache_jump(rip, r.func, n << 16, &r.pages);
+        if user {
+            cache.spaces[0].add(rip, r.func, n << 16, &r.pages);
+        }
         Some((r.func, n << 16))
+    }
+
+    /// The user half of the jump cache was cleared: put back what this address space, or else
+    /// the one before it, last used, as far as the code is still mapped and unchanged.
+    fn restore_jumps(&mut self, cache: &mut BlockCache) {
+        cache.epoch = self.jc_epoch;
+        let known = cache.spaces.iter().position(|s| s.cr3 == self.cr3);
+        let mut space = match known {
+            Some(k) => cache.spaces.remove(k),
+            // After a fork the child runs the same code.
+            None => cache.spaces.first().map(|s| Space { cr3: self.cr3, pages: s.pages.clone(), jumps: s.jumps.clone() }).unwrap_or(Space { cr3: self.cr3, ..Default::default() }),
+        };
+        let cr2 = self.cr2;
+        let mut ok = 0u64;
+        for (k, &(va, pa, gen)) in space.pages.iter().enumerate() {
+            let same = self.mem.page_gen[(pa / PAGE) as usize] == gen && self.fetch_pa(va).is_ok_and(|p| p == pa);
+            ok |= (same as u64) << k;
+        }
+        self.cr2 = cr2;
+        for (k, p) in space.pages.iter().enumerate() {
+            if ok >> k & 1 != 0 {
+                self.jc_pages[1].insert(p.0);
+            }
+        }
+        if ok.count_ones() as usize != space.pages.len() {
+            // Start over with what is left, or changed pages would pile up.
+            let old = std::mem::take(&mut space.pages);
+            for j in std::mem::take(&mut space.jumps) {
+                if j.3 & !ok == 0 {
+                    let pages: Vec<_> = (0..old.len()).filter(|k| j.3 >> k & 1 != 0).map(|k| old[k]).collect();
+                    space.add(j.0, j.1, j.2, &pages);
+                }
+            }
+        }
+        for &(rip, func, entry, _) in &space.jumps {
+            self.cache_jump(rip, func, entry, &[]);
+        }
+        cache.spaces.insert(0, space);
+        cache.spaces.truncate(SPACES);
     }
 
     /// Run for up to `blocks` units of work, polling devices every so often.

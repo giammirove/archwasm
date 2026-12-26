@@ -131,6 +131,8 @@ pub struct Cpu {
     pub jc: JumpCache,
     /// Virtual pages holding code of the regions in each half of `jc`, as a hashed set.
     pub jc_pages: [PageSet; 2],
+    /// How often the user half was cleared.
+    pub jc_epoch: u32,
     /// Slots of each half in use.
     pub jc_filled: [Filled<1024>; 2],
     pub mem: Mem,

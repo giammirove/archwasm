@@ -493,6 +493,7 @@ impl Cpu {
         for (k, flush) in [kernel, user].into_iter().enumerate() {
             if flush && !self.jc_pages[k].empty {
                 crate::run::helpers::event(11 + k);
+                self.jc_epoch = self.jc_epoch.wrapping_add((k == 1) as u32);
                 let half = self.jc.half(k == 1);
                 match self.jc_filled[k].take() {
                     Some(l) => l.iter().for_each(|&s| half[s as usize] = JumpEnt::EMPTY),
