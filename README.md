@@ -53,7 +53,7 @@ Measured on one laptop on 26 December 2026, ours and unkernel in Node. Lower is 
 Over 12 programs, this project takes 3 to 11 times as long as native Linux, 6 times on average. The comparison is
 not exact. unkernel was built from commit 0e61fec (also Linux 7.4) and runs ARM programs from Alpine, so not the same
 binaries; its programs were timed in one started machine, ours in four or more. The numbers are after a few seconds of
-warm-up. [docs/performance.md](docs/performance.md) has the details, what was tried, and the papers used.
+warm-up.
 
 ## Build
 
