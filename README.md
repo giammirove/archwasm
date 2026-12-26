@@ -79,9 +79,11 @@ checked against checksums in the `Makefile`.
 
 ## Publish on GitHub Pages
 
-Once, in the repository settings: Pages, Source, "GitHub Actions". Then `make publish`
-uploads `dist/` as a release and the workflow deploys it. Publish old disk chunks along with new
-ones (the default), or machines saved in browsers stop working.
+Once, in the repository settings: Pages, Source, "GitHub Actions". Then Actions, "Build and deploy site", "Run workflow"
+builds everything on GitHub, tests it in Chromium and deploys it. Disk chunks of earlier images are carried over from the
+live site, because machines saved in browsers need them.
+
+`make publish` instead uploads the `dist/` built on your machine as a release, for the other workflow to deploy.
 
 ## Licence
 

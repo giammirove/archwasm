@@ -14,7 +14,8 @@ const profile = mkdtempSync(`${root}build/tmp/chromium-`);
 const server = spawn(process.execPath, [`${root}web/serve.mjs`, String(port), 'arch'], { stdio: 'inherit' });
 let chrome;
 const launch = () => spawn('chromium', ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
-  '--no-first-run', '--window-size=900,700', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  // Chromium's sandbox does not work for root, as in a container.
+  ...(process.getuid() ? [] : ['--no-sandbox']), '--no-first-run', '--window-size=900,700', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
 const done = (code) => {
   server.kill();
   chrome.on('exit', () => { rmSync(profile, { recursive: true, force: true }); process.exit(code); });

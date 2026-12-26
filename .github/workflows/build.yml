@@ -1,0 +1,99 @@
+# Builds the site from this repository, tests it in Chromium and deploys it to GitHub Pages.
+# Start it by hand: Actions, "Build and deploy site", "Run workflow".
+name: Build and deploy site
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container:
+      image: archlinux:latest
+      # build-rootfs.sh runs pacman-key in a sandbox of its own; Chromium needs shared memory.
+      options: --privileged --shm-size=2g
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0
+      NODE_VERSION: v27.0.0-alpha.0.5.0
+      NODE_SHA256: 96b52475cacb077d556c1a9669d7b5a5bd7ca61589520df18716d47a8db9c812
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel bc bubblewrap chromium cpio curl e2fsprogs git \
+            libarchive libelf llvm openssl perl python rustup xz zstd
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          curl -fL --retry 3 -o /tmp/node.tar.xz "https://nodejs.org/dist/$NODE_VERSION/node-$NODE_VERSION-linux-x64.tar.xz"
+          echo "$NODE_SHA256  /tmp/node.tar.xz" | sha256sum -c
+          mkdir /opt/node
+          tar -xf /tmp/node.tar.xz -C /opt/node --strip-components=1
+          echo /opt/node/bin >> "$GITHUB_PATH"
+          df -h .
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Name the caches after what goes into them
+        id: key
+        run: |
+          echo "kernel=kernel-$({ cat kernel/wasm.config scripts/build-kernel.sh; grep 'cdn.kernel.org' Makefile; } | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
+          echo "disk=disk-$({ cat scripts/build-rootfs.sh scripts/mirrorlist; grep 'archive.archlinux.org' Makefile; } | sha256sum | cut -c1-20)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: kernel
+        with:
+          key: ${{ steps.key.outputs.kernel }}
+          path: |
+            build/kernel/vmlinux
+            build/kernel/.config
+      - name: Build the kernel
+        if: steps.kernel.outputs.cache-hit != 'true'
+        run: make kernel
+      - uses: actions/cache/save@v6
+        if: steps.kernel.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.key.outputs.kernel }}
+          path: |
+            build/kernel/vmlinux
+            build/kernel/.config
+      - uses: actions/cache/restore@v6
+        id: disk
+        with:
+          key: ${{ steps.key.outputs.disk }}
+          path: build/arch.ext4
+      - name: Build the disk image
+        if: steps.disk.outputs.cache-hit != 'true'
+        run: make disk
+      - uses: actions/cache/save@v6
+        if: steps.disk.outputs.cache-hit != 'true'
+        with:
+          key: ${{ steps.key.outputs.disk }}
+          path: build/arch.ext4
+      - name: Build and test the site
+        # -o: these two are done, whatever the dates of the files say.
+        run: make -o build/kernel/vmlinux -o build/arch.ext4 test
+      - name: Keep what machines saved by visitors need
+        run: node scripts/keep-chunks.mjs "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/"
+      - name: Check the size
+        run: |
+          du -sh dist
+          test "$(du -sm dist | cut -f1)" -lt 1000
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
