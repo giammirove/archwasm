@@ -1,8 +1,33 @@
 # Builds the site from this repository, tests it in Chromium and deploys it to GitHub Pages.
-# Start it by hand: Actions, "Build and deploy site", "Run workflow".
+# Runs when a push changes something the site is made of, or by hand: Actions, "Build and deploy
+# site", "Run workflow".
 name: Build and deploy site
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .cargo/**
+      - .github/workflows/build.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Makefile
+      - kernel/wasm.config
+      - scripts/NOTICE.txt
+      - scripts/build-*
+      - scripts/keep-chunks.mjs
+      - scripts/mirrorlist
+      - vm/Cargo.toml
+      - vm/src/**
+      - wasm/**
+      - web/browser-test.mjs
+      - web/disk.mjs
+      - web/index.html
+      - web/machine.mjs
+      - web/offline.js
+      - web/serve.mjs
+      - web/state.mjs
+      - web/worker.mjs
 permissions:
   contents: read
 concurrency:
