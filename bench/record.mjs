@@ -2,6 +2,7 @@
 // Measure a core build once, save the numbers, and compare it with builds measured earlier.
 // Usage: node bench/record.mjs [--programs] [--again] NEW.wasm [OLD.wasm...]
 //   --programs  also time the ordinary programs of all.sh; --again  add samples to saved ones
+// KERNEL=vmlinux measures with another kernel, saved separately.
 // Results are in build/bench-results.json, by content of the build and of the benchmark.
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -13,7 +14,7 @@ const programs = flag('--programs'), again = flag('--again');
 const read = (f) => { try { return readFileSync(f, 'utf8').trim(); } catch { return ''; } };
 const cores = read('/sys/devices/cpu_core/cpus') || '0-3';
 const hash = (...files) => { const h = createHash('sha256'); for (const f of files) h.update(readFileSync(f)); return h.digest('hex').slice(0, 16); };
-const at = (f) => root + f, kernel = at('build/kernel/vmlinux');
+const at = (f) => root + f, kernel = process.env.KERNEL ?? at('build/kernel/vmlinux');
 const suites = {
   kernel: { runs: 3, key: hash(kernel, at('bench/kernel.c'), at('bench/cycles.mjs')), script: ['bench/cycles.mjs'],
     line: /^(\S+)\s+(\d+) cycles.* (\d+) ns$/gm, take: (m) => [[`${m[1]} ns`, +m[3]], [`${m[1]} cycles`, +m[2]]] },

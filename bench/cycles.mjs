@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Processor cycles and instructions per kernel operation on the main thread, which unlike times do not depend on
-// the clock speed. Needs perf. Usage: CORE=core.wasm node bench/cycles.mjs [NAME...]
+// the clock speed. Needs perf. Usage: [KERNEL=vmlinux] CORE=core.wasm node bench/cycles.mjs [NAME...]
 // /bench/kernel is linked with musl, as in the comparison with unkernel: starting a static glibc
 // program costs 136,000 more instructions, for sorting its exception tables.
 import { readFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(ops)
 let out = '';
 const m = await createMachine({
   core: readFileSync(process.env.CORE ?? `${root}target/wasm32-unknown-unknown/release/archwasm.wasm`),
-  kernel: readFileSync(`${root}build/kernel/vmlinux`),
+  kernel: readFileSync(process.env.KERNEL ?? `${root}build/kernel/vmlinux`),
   append: 'quiet init=/bin/bash', ramMb: 1024, disk: openDisk(fileBase(`${root}build/bench.ext4`)),
   onConsole: (b) => { out += Buffer.from(b).toString('latin1'); },
 });
