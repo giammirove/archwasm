@@ -155,8 +155,19 @@ struct Group {
     area: Option<Area>,
     first: usize,
     last: usize,
+    /// Block of the first access.
+    block: usize,
     /// Local holding the host address of `lo`, if the group is worth one.
     local: Option<u32>,
+}
+
+/// What is known at some point of a region.
+#[derive(Clone)]
+struct Known {
+    syms: [Sym; 16],
+    abs: u32,
+    /// Groups whose first access has run on every way here.
+    groups: Vec<usize>,
 }
 
 enum Access {
@@ -209,7 +220,12 @@ struct Emit<'a> {
     /// Label depth of the current block; anything deeper is conditional.
     base_depth: usize,
     groups: Vec<Group>,
-    block_groups: usize,
+    /// Groups that can be reused here.
+    known_groups: Vec<usize>,
+    current: usize,
+    /// What is known at the end of each block, and on each way into merge blocks.
+    after: Vec<Option<Known>>,
+    arrivals: Vec<Vec<Known>>,
     /// Group of each memory access in emission order, filled by the first pass.
     accesses: Vec<usize>,
     access_no: usize,
@@ -262,7 +278,10 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         va: Sym { id: 0, off: 0 },
         base_depth: 0,
         groups: vec![],
-        block_groups: 0,
+        known_groups: vec![],
+        current: 0,
+        after: vec![None; n],
+        arrivals: vec![vec![]; n],
         accesses: vec![],
         access_no: 0,
         planned: false,
@@ -421,6 +440,8 @@ impl Emit<'_> {
 
     fn body(&mut self) {
         self.labels = vec![Label::Exit];
+        self.arrivals.iter_mut().for_each(Vec::clear);
+        self.forget_syms();
         self.tree(self.r.order[0]);
     }
 
@@ -531,7 +552,11 @@ impl Emit<'_> {
         } else if self.r.merge[t] {
             let d = self.depth(Label::Merge(t));
             self.c.br(d);
+            let known = self.after[from].clone().unwrap();
+            self.arrivals[t].push(known);
         } else {
+            let known = self.after[from].clone().unwrap();
+            (self.syms, self.abs, self.known_groups) = (known.syms, known.abs, known.groups);
             self.tree(t);
         }
     }
@@ -547,8 +572,13 @@ impl Emit<'_> {
         }
         self.touched = false;
         self.base_depth = self.labels.len();
-        self.block_groups = self.groups.len();
-        self.forget_syms();
+        self.current = b;
+        // Programs gain little from it, and keep fewer values in registers.
+        if self.r.loop_head[b] || self.user {
+            self.forget_syms();
+        } else if self.r.merge[b] {
+            self.meet(b);
+        }
         for (k, (at, i)) in blk.insns.iter().enumerate() {
             self.leaving = blk.term == Term::Leave && k + 1 == blk.insns.len();
             self.at = *at;
@@ -566,6 +596,7 @@ impl Emit<'_> {
             self.track(i, &before);
         }
         self.out_kind[b] = self.touched.then_some(self.kind);
+        self.after[b] = Some(Known { syms: self.syms, abs: self.abs, groups: self.known_groups.clone() });
         match blk.term {
             Term::Goto(a) => self.branch(b, a),
             Term::Cond(c, x, y) => {
@@ -613,8 +644,10 @@ impl Emit<'_> {
                 // The last destination is for all other numbers.
                 uleb(&mut self.c.0, blk.entries.len() as u64 - 1);
                 for t in &blk.entries {
-                    let d = self.depth(Label::Merge(self.r.target(*t).unwrap()));
+                    let t = self.r.target(*t).unwrap();
+                    let d = self.depth(Label::Merge(t));
                     uleb(&mut self.c.0, d as u64);
+                    self.arrivals[t].push(self.after[b].clone().unwrap());
                 }
             }
             Term::Leave => {}
@@ -917,6 +950,23 @@ impl Emit<'_> {
         self.syms = std::array::from_fn(|_| self.fresh());
         self.abs = self.fresh().id;
         self.va = self.fresh();
+        self.known_groups.clear();
+    }
+    /// Keep what is known on all ways into merge block `b`.
+    fn meet(&mut self, b: usize) {
+        let ways = std::mem::take(&mut self.arrivals[b]);
+        self.forget_syms();
+        let Some((first, rest)) = ways.split_first() else { return };
+        for r in 0..16 {
+            if rest.iter().all(|k| k.syms[r] == first.syms[r]) {
+                self.syms[r] = first.syms[r];
+            }
+        }
+        if rest.iter().all(|k| k.abs == first.abs) {
+            self.abs = first.abs;
+        }
+        let known = |g: &&usize| rest.iter().all(|k| k.groups.contains(g));
+        self.known_groups = first.groups.iter().filter(known).copied().collect();
     }
     /// Recognise results at a constant distance from a known value. `before` holds the
     /// values the instruction started with; `def_r` has already renewed what it wrote.
@@ -976,9 +1026,11 @@ impl Emit<'_> {
         if let (Some(hi), true) = (lo.checked_add(size as i64), self.labels.len() == self.base_depth) {
             let fits = |g: &Group| {
                 let (l, h) = (g.lo.min(lo), g.hi.max(hi));
-                g.id == id && g.area == area && h.checked_sub(l).is_some_and(|d| d <= span)
+                // A write that may not happen must not make an earlier read ask for writing.
+                let may = !write || g.write || g.block == self.current;
+                may && g.id == id && g.area == area && h.checked_sub(l).is_some_and(|d| d <= span)
             };
-            if let Some(k) = (self.block_groups..self.groups.len()).rev().find(|&k| fits(&self.groups[k])) {
+            if let Some(k) = self.known_groups.iter().rev().copied().find(|&k| fits(&self.groups[k])) {
                 let g = &mut self.groups[k];
                 g.lo = g.lo.min(lo);
                 g.hi = g.hi.max(hi);
@@ -987,7 +1039,8 @@ impl Emit<'_> {
                 slot = k;
             } else {
                 slot = self.groups.len();
-                self.groups.push(Group { id, lo, hi, write, area, first: n, last: n, local: None });
+                self.known_groups.push(slot);
+                self.groups.push(Group { id, lo, hi, write, area, first: n, last: n, block: self.current, local: None });
             }
         }
         self.accesses.push(slot);
