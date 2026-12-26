@@ -16,8 +16,8 @@ the page upgrades), and no connections to sites that do not allow web pages. Roo
 
 [unkernel](https://github.com/pithings/unkernel) also runs Linux in a web page, but compiles the
 kernel itself to WebAssembly and emulates only the programs. It is well ahead on features and on
-everything that keeps the kernel busy; this project was faster at computation in our tests. It runs the official x86-64 Arch packages on an
-unmodified kernel.
+everything that keeps the kernel busy; this project was faster at most computation in our tests. It
+runs the official x86-64 Arch packages on an unmodified kernel.
 
 | | unkernel | This project |
 |---|---|---|
@@ -57,31 +57,35 @@ warm-up. [docs/performance.md](docs/performance.md) has the details, what was tr
 
 ## Build
 
-Needs an x86-64 Linux machine with Rust (target `wasm32-unknown-unknown`), a recent Node
-(tested with v27.0.0-alpha.0.5.0; Node 22 runs out of memory booting the machine), a C toolchain, `llvm-strip`, `bsdtar`, `bwrap` and `mke2fs` 1.47.1 or later. Put these in place, after
-checking their signatures:
-
-| File | From |
-|---|---|
-| `build/kernel-dl/linux-7.4/` (unpacked) | kernel.org, `linux-7.4.tar.xz` |
-| `build/arch-dl/archlinux-bootstrap-x86_64.tar.zst` | an Arch mirror, `iso/2026.12.01/` |
-| `build/xterm/package/` (unpacked) | npm, `@xterm/xterm` 6.0.0 |
-
 ```sh
-scripts/build-kernel.sh
-scripts/build-rootfs.sh
-scripts/build-wasm.sh
-node scripts/build-site.mjs     # writes dist/ and dist-local/
-node web/serve.mjs              # http://localhost:8080/
+make            # download, compile and build the site into dist/ and dist-local/
+make serve      # http://localhost:8080/
+make run        # or: run the machine in this terminal
+make test       # unit tests, and both versions of the site in Chromium
 ```
 
-`dist-local/` needs no server: open its `index.html` in Chromium or Chrome.
+`dist-local/` needs no server: open its `index.html` in Chromium or Chrome. `make help` lists the other targets.
 
-`node web/browser-test.mjs` tests `dist/` in Chromium, and `dist-local/` with `--local`. `node web/node.mjs` runs the machine in a
-terminal.
+This needs an x86-64 Linux machine with about 12 GB of free disk space, and:
+
+- Rust with the target `wasm32-unknown-unknown`
+- a recent Node, tested with v27.0.0-alpha.0.5.0 (Node 22 runs out of memory booting the machine); `make NODE=/path/to/node`
+  picks another one
+- what a Linux kernel build needs (a C toolchain, `flex`, `bison`, `bc`), `llvm-strip`, `bsdtar`, `bwrap`, `debugfs` and
+  `mke2fs` 1.47.1 or later, and `curl`
+
+Linux 7.4, the Arch bootstrap image of 1 December 2026 and xterm.js 6.0.0 are downloaded from their official sites and
+checked against checksums in the `Makefile`.
 
 ## Publish on GitHub Pages
 
-Once, in the repository settings: Pages, Source, "GitHub Actions". Then `scripts/publish.sh`
+Once, in the repository settings: Pages, Source, "GitHub Actions". Then `make publish`
 uploads `dist/` as a release and the workflow deploys it. Publish old disk chunks along with new
 ones (the default), or machines saved in browsers stop working.
+
+## Licence
+
+Copyright (c) 2026 Gianmaria Rovelli. The code in this repository is free software under the
+[GNU General Public License, version 2](LICENSE) (GPL-2.0-only), like Linux. `kernel/unkernel-like.config` is adapted from
+[unkernel](https://github.com/pithings/unkernel) (GPL-2.0-or-later). The built site also contains Linux, Arch Linux packages
+and xterm.js under their own licences, see [scripts/NOTICE.txt](scripts/NOTICE.txt).
