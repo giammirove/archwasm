@@ -103,6 +103,7 @@ const IMPORTS: &[(&str, &[u8], &[u8])] = &[
     ("jit_exec", &[I32, I64], &[I32]),
     ("jit_flags", &[I32, I64, I64], &[I64]),
     ("jit_reach", &[I64, I32], &[I64]),
+    ("jit_tsc", &[], &[I64]),
 ];
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
@@ -111,6 +112,7 @@ const F_ST128: u32 = 3;
 const F_EXEC: u32 = 4;
 const F_FLAGS: u32 = 5;
 const F_REACH: u32 = 6;
+const F_TSC: u32 = 7;
 
 /// What is statically known about how the current flags were produced.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -355,7 +357,9 @@ fn flag_effect(i: &Insn) -> (u8, u8) {
         0x140..=0x14f | 0x190..=0x19f => (cond(op), 0),
         0xfa..=0xfc => (0, 0),
         0x9d => (0, L_ALL),
-        0x101 if i.rm_is_reg && k == 7 && i.rm & 7 == 0 => (0, 0),
+        0x101 if i.rm_is_reg && k == 7 && i.rm & 7 < 2 => (0, 0),
+        0x131 => (0, 0),
+        0x1ae if i.rm_is_reg => (0, 0),
         0x50..=0x5f | 0x63 | 0x68 | 0x6a | 0x86..=0x8d | 0x90..=0x99 | 0xb0..=0xbf | 0xc6 | 0xc7
         | 0xc9 | 0x10d | 0x118..=0x11f | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1c8..=0x1cf => (0, 0),
         0x110..=0x117 | 0x128..=0x12d | 0x150..=0x17f | 0x1c2..=0x1c6 | 0x1d0..=0x1fe => (0, 0),
@@ -2406,10 +2410,82 @@ impl Emit<'_> {
         self.set_kind(Kind::Carry);
     }
 
+    /// Instructions that switching between processes and reading the clock are made of.
+    fn system(&mut self, i: &Insn) -> bool {
+        // SAFETY: the caller of `compile` passes the live CPU.
+        let cr4 = unsafe { (*self.live_cpu).cr4 };
+        let (k, reg) = (i.reg & 7, i.rm_is_reg);
+        let base = |k: u8| offset_of!(Cpu, base) + if k & 1 == 0 { FS } else { GS } * 8;
+        match i.op & 0xff {
+            // RDFSBASE, RDGSBASE, WRFSBASE, WRGSBASE
+            0xae if reg && i.rep == REP_F3 && k < 4 && i.osz == 8 && cr4 >> 16 & 1 != 0 => {
+                if k < 2 {
+                    self.field(0x29, base(k));
+                    self.rset(i, i.rm, 8);
+                } else {
+                    self.c.i32(0);
+                    self.rget(i, i.rm, 8);
+                    self.c.mem(0x37, self.cpu + base(k) as u32);
+                }
+            }
+            // RDTSC, RDTSCP
+            0x31 if !self.user => self.tsc(),
+            0x01 if !self.user && reg && k == 7 && i.rm & 7 == 1 => {
+                self.tsc();
+                self.field(0x35, offset_of!(Cpu, tsc_aux));
+                let l = self.def_r(1);
+                self.c.set(l);
+            }
+            // SHLD, SHRD
+            0xa4 | 0xa5 | 0xac | 0xad if i.osz == 8 && reg && self.live == 0 => {
+                let left = i.op & 8 == 0;
+                let (one, rest) = if left { (I64_SHL, I64_SHR_U) } else { (I64_SHR_U, I64_SHL) };
+                if i.op & 1 == 0 {
+                    self.c.i64(i.imm & 63);
+                } else {
+                    let l = self.use_r(1);
+                    self.c.get(l);
+                }
+                self.c.set(T);
+                self.rget(i, i.rm, 8);
+                self.c.get(T);
+                self.c.op(one);
+                // In two steps, for counts of 0.
+                self.rget(i, i.reg, 8);
+                self.c.i64(1);
+                self.c.op(rest);
+                self.c.get(T);
+                self.c.i64(-1);
+                self.c.op(I64_XOR);
+                self.c.op(rest);
+                self.c.op(I64_OR);
+                self.rset(i, i.rm, 8);
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn tsc(&mut self) {
+        self.c.call(F_TSC);
+        self.c.tee(T);
+        self.c.i64(0xffff_ffff);
+        self.c.op(I64_AND);
+        let l = self.def_r(0);
+        self.c.set(l);
+        self.c.get(T);
+        self.c.i64(32);
+        self.c.op(I64_SHR_U);
+        let l = self.def_r(2);
+        self.c.set(l);
+    }
+
     fn two_byte(&mut self, i: &Insn) -> bool {
         let op = i.op as u8;
         let osz = i.osz as u32;
         let bsz = if op & 1 == 0 { 1 } else { osz };
+        if self.system(i) {
+            return true;
+        }
         match op {
             0x0d | 0x18..=0x1f => {}
             0x05 if self.leaving && self.sce => self.syscall(),

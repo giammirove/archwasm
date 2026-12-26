@@ -557,6 +557,9 @@ pub mod helpers {
             0
         })
     }
+    pub unsafe fn tsc(c: *mut Cpu) -> u64 {
+        (*c).tsc()
+    }
     /// See `Cpu::reach`; `what` is the length, plus 0x10000 for writing.
     pub unsafe fn reach(c: *mut Cpu, va: u64, what: i32) -> u64 {
         (*c).reach(va, what as u64 & 0xffff, what >> 16 != 0)

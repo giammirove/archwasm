@@ -1,6 +1,7 @@
 //! x87 with software 80-bit extended arithmetic. Precision control and exception flags are
 //! not modelled; transcendental functions are evaluated in f64.
 
+use crate::mmu::{RD, WR};
 use crate::cpu::*;
 use crate::decode::*;
 use crate::flags::*;
@@ -707,6 +708,22 @@ impl Cpu {
         if a & 15 != 0 {
             return Err(Exc::gp(0));
         }
+        if let Some(p) = self.tlb_hit(a, 416, WR) {
+            let f = &self.fpu;
+            let p = p as *mut u128;
+            let head = f.cw as u128 | (f.status() as u128) << 16 | (f.valid as u128) << 32;
+            // SAFETY: a hit covers the whole range.
+            unsafe {
+                p.write_unaligned(head);
+                p.add(1).write_unaligned((self.mxcsr as u128 | 0xffff << 32) << 64);
+                for k in 0..8 {
+                    let v = f.st[f.at(k)];
+                    p.add(2 + k as usize).write_unaligned(v.m as u128 | (v.se as u128) << 64);
+                }
+                (p.add(10) as *mut [u128; 16]).write_unaligned(self.xmm);
+            }
+            return Ok(());
+        }
         // Touch the last byte first so a fault leaves nothing half-written.
         self.st(a + 408, 8, 0)?;
         let f = self.fpu.clone();
@@ -740,6 +757,18 @@ impl Cpu {
         f.top = (head >> 27 & 7) as u8;
         f.valid = (head >> 32) as u8;
         self.mxcsr = mxcsr as u32;
+        if let Some(p) = self.tlb_hit(a, 416, RD) {
+            let p = p as *const u128;
+            for k in 0..8 {
+                // SAFETY: a hit covers the whole range.
+                let v = unsafe { p.add(2 + k as usize).read_unaligned() };
+                let to = self.fpu.at(k);
+                self.fpu.st[to] = F80 { m: v as u64, se: (v >> 64) as u16 };
+            }
+            // SAFETY: as above.
+            self.xmm = unsafe { (p.add(10) as *const [u128; 16]).read_unaligned() };
+            return Ok(());
+        }
         for k in 0..8 {
             let v = self.ld128(a + 32 + k as u64 * 16)?;
             let p = self.fpu.at(k);
