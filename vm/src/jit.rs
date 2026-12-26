@@ -573,8 +573,7 @@ impl Emit<'_> {
         self.touched = false;
         self.base_depth = self.labels.len();
         self.current = b;
-        // Programs gain little from it, and keep fewer values in registers.
-        if self.r.loop_head[b] || self.user {
+        if self.r.loop_head[b] {
             self.forget_syms();
         } else if self.r.merge[b] {
             self.meet(b);

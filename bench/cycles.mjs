@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Processor cycles and instructions per kernel operation, which unlike times do not depend on
 // the clock speed. Needs perf. Usage: CORE=core.wasm node bench/cycles.mjs [NAME...]
+// /bench/kernel is linked with musl, as in the comparison with unkernel: starting a static glibc
+// program costs 136,000 more instructions, for sorting its exception tables.
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';

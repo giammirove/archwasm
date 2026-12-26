@@ -40,7 +40,7 @@ function results(wasm, name) {
     const p = pinned(suite.script, { CORE: wasm }), hits = [...p.stdout.matchAll(suite.line)];
     if (p.status !== 0 || !hits.length) throw new Error(`${wasm}: ${name} failed\n${p.stdout.slice(-500)}${p.stderr.slice(-1500)}`);
     const worst = Math.max(before, reference());
-    if (worst > all.reference * 1.2) {
+    if (worst > all.reference * 1.1) {
       console.error(`${name}: laptop busy or hot (reference ${worst.toFixed(0)} ms, normally ${all.reference.toFixed(0)}); run not used`);
       if (!retries--) throw new Error('too much disturbance, nothing saved');
       spawnSync('sleep', ['30']); k--; continue;
