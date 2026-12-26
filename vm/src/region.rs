@@ -21,7 +21,7 @@ pub const WAYS: usize = 16;
 /// kernel slightly faster but tripled the code generated while it starts, and the time for that.
 /// It pays where all system calls come in: a simple one then stays in one region.
 const LIMITS: (usize, usize, u32, usize) = (MAX_INSNS, MAX_BLOCKS, INLINE_KERNEL, WAYS);
-const LIMITS_SYSCALL: (usize, usize, u32, usize) = (1400, 320, 4, 4);
+const LIMITS_SYSCALL: (usize, usize, u32, usize) = (3600, 800, 4, 12);
 /// Larger functions are shared by their callers instead of being copied into them, counting only
 /// what has run.
 const MAX_CALLEE: usize = 48;
