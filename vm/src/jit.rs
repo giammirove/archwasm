@@ -147,7 +147,7 @@ enum Label {
 
 const L_CF: u8 = 1;
 const L_REST: u8 = 2;
-const L_ALL: u8 = 3;
+pub(crate) const L_ALL: u8 = 3;
 
 /// A guest address as an unknown value, identified by number, plus a constant.
 #[derive(Clone, Copy, PartialEq)]
@@ -188,8 +188,9 @@ struct Effect {
     used: u64,
     set: u64,
     maybe: u64,
-    /// State is stored.
+    /// State is stored, except for these.
     spill: bool,
+    skip: u64,
     /// All state is replaced by what is in memory.
     reload: bool,
 }
@@ -390,7 +391,7 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
 }
 
 /// `(flags read, flags overwritten)` for liveness; unknown instructions read everything.
-fn flag_effect(i: &Insn) -> (u8, u8) {
+pub(crate) fn flag_effect(i: &Insn) -> (u8, u8) {
     let op = i.op as u8;
     let k = i.reg & 7;
     let cond = |c: u8| match c >> 1 & 7 {
@@ -451,9 +452,17 @@ impl Emit<'_> {
             }
         }
     }
+    /// Whether block `b` ends in a call to a function that does not look at the flags.
+    fn quiet_call(&self, b: usize) -> bool {
+        let blk = &self.r.blocks[b];
+        matches!(blk.term, Term::Call(_)) && blk.insns.last().is_some_and(|(at, i)| {
+            i.op == 0xe8 && self.r.quiet.contains(&at.wrapping_add(i.len as u64).wrapping_add(i.imm as u64))
+        })
+    }
     fn live_out(&self, b: usize) -> u8 {
         let blk = &self.r.blocks[b];
         let mut l = match blk.term {
+            Term::Call(_) if self.quiet_call(b) => return 0,
             Term::Leave | Term::Expect(_) | Term::Switch(..) | Term::Call(_) => return L_ALL,
             Term::Cond(c, ..) => match c >> 1 & 7 { 1 => L_CF, 3 => L_ALL, _ => L_REST },
             Term::Goto(_) | Term::Enter => 0,
@@ -497,7 +506,7 @@ impl Emit<'_> {
                 self.live_state[b][n] = live;
                 for (k, e) in self.effects[b].iter().enumerate().rev() {
                     // A write that may not happen leaves the old value in use.
-                    live = e.used | e.maybe | if e.reload { 0 } else { live & !e.set } | if e.spill { dirty[k] } else { 0 };
+                    live = e.used | e.maybe | if e.reload { 0 } else { live & !e.set } | if e.spill { dirty[k] & !e.skip } else { 0 };
                     self.live_state[b][k] = live;
                 }
                 // The block's end comes first when something changed there.
@@ -854,6 +863,12 @@ impl Emit<'_> {
             }
             let before = self.syms;
             self.pos = k;
+            if self.calling && self.quiet_call(b) {
+                // Not even a fault while pushing the return address needs them.
+                let flags = 1 << CCD | 1 << CCS | 1 << OP;
+                self.effects[b][k].skip = flags;
+                self.c.2.dirty &= !flags;
+            }
             self.insn(i);
             assert_eq!(self.c.2.depth, self.c.2.base, "blocks at {at:x}");
             self.note(b, k);

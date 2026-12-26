@@ -95,6 +95,8 @@ pub struct Region {
     pub entries: Vec<u64>,
     /// Physical addresses of jump table targets left out, each with that of the jump.
     pub cuts: Vec<(u64, u64)>,
+    /// Functions that replace all arithmetic flags before reading any.
+    pub quiet: HashSet<u64>,
 }
 
 impl Block {
@@ -179,6 +181,28 @@ impl Finder<'_> {
             }
         };
         Some(pa | va % PAGE)
+    }
+    /// Whether the code at `at` replaces all arithmetic flags before reading any or branching.
+    fn replaces_flags(&mut self, mut at: u64) -> bool {
+        let mut replaced = 0;
+        for _ in 0..24 {
+            let Some(i) = self.fetch(at) else { return false };
+            let (read, written) = crate::jit::flag_effect(&i);
+            if read & !replaced != 0 {
+                return false;
+            }
+            replaced |= written;
+            if replaced == crate::jit::L_ALL {
+                return true;
+            }
+            at = at.wrapping_add(i.len as u64);
+            match i.op {
+                0xe9 | 0xeb => at = at.wrapping_add(i.imm as u64),
+                _ if crate::run::ends_block(&i) => return false,
+                _ => {}
+            }
+        }
+        false
     }
     /// Whether the block at `va` has ever run, as far as is known.
     fn has_run(&mut self, va: u64) -> bool {
@@ -444,6 +468,15 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
     }
     let e = *index.get(&(0, entry))?;
     entries.retain(|k| index.contains_key(k));
+    let mut quiet = HashSet::new();
+    for b in &blocks {
+        if let (Term::Call(_), Some((at, i))) = (b.term, b.insns.last()) {
+            let to = at.wrapping_add(i.len as u64).wrapping_add(i.imm as u64);
+            if i.op == 0xe8 && !quiet.contains(&to) && f.replaces_flags(to) {
+                quiet.insert(to);
+            }
+        }
+    }
     let mut r = Region {
         rpo: vec![],
         idom: vec![],
@@ -455,6 +488,7 @@ pub fn discover(c: &mut Cpu, entry: u64, history: &History) -> Option<Region> {
         pages: f.pages,
         entries: vec![],
         cuts,
+        quiet,
     };
     loop {
         if entries.len() == 1 {
