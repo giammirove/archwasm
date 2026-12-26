@@ -14,8 +14,9 @@ pub struct Mem {
     /// Pages written since `take_dirty` returned them. Writes that hit the TLB are not seen, so
     /// a page counts as written once it gets a write entry.
     pub dirty: Vec<bool>,
-    /// 1 for pages that compiled kernel code may write without telling anybody: already dirty
-    /// and without translated code.
+    /// Bit 0: compiled kernel code may write to the page without telling anybody, as it is dirty
+    /// already and has no translated code. Bit 1: the same for the next page, so that one look
+    /// is enough for an access that may reach into it.
     pub open: Vec<u8>,
 }
 
@@ -71,10 +72,18 @@ impl Mem {
         }
     }
 
+    /// Let compiled code write to a page directly, or no longer. See `open`.
+    pub fn set_open(&mut self, page: usize, open: bool) {
+        self.open[page] = self.open[page] & 2 | open as u8;
+        if let Some(before) = page.checked_sub(1) {
+            self.open[before] = self.open[before] & 1 | (open as u8) << 1;
+        }
+    }
+
     /// Note that code was translated from this page. Returns whether that is new, in which case
     /// the TLB's write entries must go.
     pub fn mark_code(&mut self, page: usize) -> bool {
-        self.open[page] = 0;
+        self.set_open(page, false);
         std::mem::replace(&mut self.code_page[page], 1) == 0
     }
 
@@ -88,11 +97,11 @@ impl Mem {
                     break;
                 }
                 *d = false;
-                self.open[p] = 0;
                 out[n] = p as u32;
                 n += 1;
             }
         }
+        out[..n].iter().for_each(|&p| self.set_open(p as usize, false));
         n
     }
 

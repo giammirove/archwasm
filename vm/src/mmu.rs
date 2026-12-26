@@ -97,13 +97,24 @@ const USER_ENTRY: usize = 1 << 15;
 const LARGE_RANGES: usize = 4;
 const NO_RANGE: (u64, u64) = (BAD, 0);
 
-const EMPTY: TlbEnt = TlbEnt { tag: BAD, addend: 0 };
+/// An entry for slot `k` that no address matches: its tag is a page that belongs in another
+/// slot, so that the distance of any address looked up here from it is at least a page.
+const fn empty(k: usize) -> TlbEnt {
+    TlbEnt { tag: 0x5a5a << 48 | if k == 0 { PAGE } else { 0 }, addend: 0 }
+}
+const fn all_empty<const N: usize>() -> [TlbEnt; N] {
+    let mut t = [empty(1); N];
+    t[0] = empty(0);
+    t
+}
+static NO_DATA: [TlbEnt; TLB_SIZE] = all_empty();
+static NO_CODE: [TlbEnt; ITLB_SIZE] = all_empty();
 
 impl Tlb {
     pub const fn new() -> Self {
         Tlb {
-            data: [[[EMPTY; TLB_SIZE]; 2]; 2],
-            code: [[EMPTY; ITLB_SIZE]; 2],
+            data: [[all_empty(); 2]; 2],
+            code: [all_empty(); 2],
             large: [NO_RANGE; LARGE_RANGES],
             global: [[0; TLB_SIZE / 64]; 3],
             walked_global: false,
@@ -111,8 +122,8 @@ impl Tlb {
         }
     }
     pub fn flush(&mut self) {
-        self.data = [[[EMPTY; TLB_SIZE]; 2]; 2];
-        self.code = [[EMPTY; ITLB_SIZE]; 2];
+        self.data = [[NO_DATA; 2]; 2];
+        self.code = [NO_CODE; 2];
         self.large = [NO_RANGE; LARGE_RANGES];
         self.global = [[0; TLB_SIZE / 64]; 3];
         self.filled.n = 0;
@@ -132,26 +143,26 @@ impl Tlb {
                 // A global page may have taken the place since.
                 if user || !keep(&self.global[acc], k) {
                     if acc == EX {
-                        self.code[user as usize][k] = EMPTY;
+                        self.code[user as usize][k] = empty(k);
                     } else {
-                        self.data[user as usize][acc][k] = EMPTY;
+                        self.data[user as usize][acc][k] = empty(k);
                     }
                 }
             }
             return;
         }
-        self.data[1] = [[EMPTY; TLB_SIZE]; 2];
-        self.code[1] = [EMPTY; ITLB_SIZE];
+        self.data[1] = [NO_DATA; 2];
+        self.code[1] = NO_CODE;
         for acc in [RD, WR] {
             for (k, e) in self.data[0][acc].iter_mut().enumerate() {
                 if !keep(&self.global[acc], k) {
-                    *e = EMPTY;
+                    *e = empty(k);
                 }
             }
         }
         for (k, e) in self.code[0].iter_mut().enumerate() {
             if !keep(&self.global[EX], k) {
-                *e = EMPTY;
+                *e = empty(k);
             }
         }
     }
@@ -172,8 +183,8 @@ impl Tlb {
         *r = (r.0.min(lo), r.1.max(hi));
     }
     pub fn flush_writes(&mut self) {
-        self.data[0][WR] = [EMPTY; TLB_SIZE];
-        self.data[1][WR] = [EMPTY; TLB_SIZE];
+        self.data[0][WR] = NO_DATA;
+        self.data[1][WR] = NO_DATA;
     }
     /// Invalidate one page. Returns true if it may be part of a large page, in which case
     /// everything has been flushed.
@@ -184,9 +195,9 @@ impl Tlb {
         }
         let vpn = (va / PAGE) as usize;
         for m in 0..2 {
-            self.data[m][RD][vpn % TLB_SIZE] = EMPTY;
-            self.data[m][WR][vpn % TLB_SIZE] = EMPTY;
-            self.code[m][vpn % ITLB_SIZE] = EMPTY;
+            self.data[m][RD][vpn % TLB_SIZE] = empty(vpn % TLB_SIZE);
+            self.data[m][WR][vpn % TLB_SIZE] = empty(vpn % TLB_SIZE);
+            self.code[m][vpn % ITLB_SIZE] = empty(vpn % ITLB_SIZE);
         }
         false
     }
@@ -284,7 +295,7 @@ impl Cpu {
                     return 0;
                 }
                 self.mem.dirty[p as usize] = true;
-                self.mem.open[p as usize] = 1;
+                self.mem.set_open(p as usize, true);
             }
         }
         self.mem.ram as u64 + a
@@ -297,7 +308,7 @@ impl Cpu {
             let p = ((a.pa + off) / PAGE) as usize;
             if self.mem.code_page[p] == 0 {
                 self.mem.dirty[p] = true;
-                self.mem.open[p] = 1;
+                self.mem.set_open(p, true);
             }
         }
     }
@@ -543,6 +554,20 @@ impl Cpu {
 mod tests {
     use super::*;
 
+    /// Compiled code takes an address for a hit if it is less than a page above the tag.
+    #[test]
+    fn nothing_matches_an_empty_entry() {
+        fn check(t: &[TlbEnt]) {
+            for (k, e) in t.iter().enumerate() {
+                for va in [e.tag, e.tag + PAGE - 1] {
+                    assert_ne!((va / PAGE) as usize % t.len(), k);
+                }
+            }
+        }
+        check(&NO_DATA);
+        check(&NO_CODE);
+    }
+
     /// Clearing only what was filled must leave the same table as looking at all of it.
     #[test]
     fn flush_address_space_clears_everything_not_global() {
@@ -565,7 +590,7 @@ mod tests {
                 }
                 let global: usize = t.data[0].iter().flatten().chain(&t.code[0]).filter(|e| e.addend == 7 && e.tag & 1 != 0).count();
                 t.flush_address_space();
-                assert!(t.data[1].iter().flatten().chain(&t.code[1]).all(|e| e.tag == BAD));
+                assert!(t.data[1].iter().flatten().chain(&t.code[1]).all(|e| e.addend == 0));
                 let left: Vec<_> = t.data[0].iter().flatten().chain(&t.code[0]).filter(|e| e.addend == 7).collect();
                 assert!(left.iter().all(|e| e.tag & 1 != 0));
                 assert_eq!(left.len(), global);

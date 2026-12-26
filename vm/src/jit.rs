@@ -1126,21 +1126,19 @@ impl Emit<'_> {
             + ((self.user as usize * 2 + acc) * size_of::<[TlbEnt; 1 << TLB_BITS]>()) as u32;
         let c = &mut self.c;
         c.get(va);
-        c.i64(8);
-        c.ops(&[I64_SHR_U, I32_WRAP]);
+        c.op(I32_WRAP);
+        c.i32(8);
+        c.op(I32_SHR_U);
         c.i32(((1 << TLB_BITS) - 1) << 4);
         c.op(I32_AND);
         c.tee(TI);
-        // The entry first: V8 makes fewer instructions of it this way round.
+        // Within the entry's page: at most a page less `size` above its tag. The tag comes
+        // first because V8 reads a right operand in memory twice.
         c.mem(0x29, table);
         c.get(va);
-        if size > 1 {
-            c.i64(size as i64 - 1);
-            c.op(I64_ADD);
-        }
-        c.i64(-4096);
-        c.op(I64_AND);
-        c.op(I64_EQ);
+        c.op(I64_SUB);
+        c.i64(size as i64 - 4096);
+        c.op(I64_GE_U);
         table + 8
     }
     fn host_addr(&mut self, va: u32, addend: u32) {
@@ -1243,13 +1241,23 @@ impl Emit<'_> {
                 c.op(I32_SHR_U);
                 c.mem(0x2d, open);
             };
+            if span > 1 {
+                // This page and the next.
+                flag(c, 0);
+                c.i32(3);
+                c.op(I32_EQ);
+                c.hint(true);
+                c.br_if(1);
+            }
             flag(c, 0);
             if span > 1 {
                 flag(c, span - 1);
                 c.op(I32_AND);
             }
+            c.i32(1);
+            c.op(I32_AND);
             c.op(I32_EQZ);
-            c.hint(false);
+            c.hint(span > 1);
             c.br_if(0);
         }
         c.br(1);
@@ -1288,6 +1296,8 @@ impl Emit<'_> {
         let c = &mut self.c;
         c.i32(0);
         c.mem(0x2d, open);
+        c.i32(1);
+        c.op(I32_AND);
         c.op(I32_EQZ);
         c.hint(false);
         c.br_if(0);
