@@ -65,6 +65,12 @@ pub const ST_MISS: i32 = 3;
 // Local variable numbering.
 const FUEL: u32 = 0;
 const R: u32 = 1;
+/// Guest registers passed from region to region as arguments: RSP, RDI, RSI, RDX. V8 has registers
+/// for five arguments; the first is FUEL. They come first among the guest registers' locals.
+pub const ARG_REGS: [usize; 4] = [4, 7, 6, 2];
+const ARGS: u64 = 0xf << R;
+/// Local of each guest register, relative to R.
+const PLACE: [u32; 16] = [4, 5, 3, 6, 0, 7, 2, 1, 8, 9, 10, 11, 12, 13, 14, 15];
 const CCD: u32 = 17;
 const CCS: u32 = 18;
 const CCA: u32 = 19;
@@ -97,7 +103,7 @@ const GROUP_LOCALS: usize = 6;
 const GROUP_SPAN: i64 = 32;
 /// The same in the kernel's fixed areas, where page boundaries do not matter; less than a page.
 const AREA_SPAN: i64 = 2048;
-const LOCALS: &[(u32, u8)] = &[(25, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32), (1, I64), (1, I32)];
+const LOCALS: &[(u32, u8)] = &[(21, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32), (1, I64), (1, I32)];
 /// `cpu.expect` as it was before a call.
 const EXPECT: u32 = G + GROUP_LOCALS as u32;
 /// Open calls including the one being made.
@@ -230,7 +236,7 @@ struct Emit<'a> {
     seen_live: Vec<u64>,
     valid_out: Vec<u64>,
     /// Sets of state stored on unusual ways out.
-    cold: Vec<u64>,
+    cold: Vec<(u64, u64)>,
     kind: Kind,
     /// Whether the current block has changed `kind` or might have, given another entry kind.
     touched: bool,
@@ -277,7 +283,7 @@ struct Emit<'a> {
 
 /// Combine compiled regions into one module.
 pub fn link(funcs: &[&Code]) -> Vec<u8> {
-    module(IMPORTS, (&[I32], &[I32]), funcs)
+    module(IMPORTS, (&[I32, I64, I64, I64, I64], &[I32]), funcs)
 }
 
 pub struct Compiled {
@@ -359,7 +365,7 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         e.c.op(I32_AND);
         e.c.set(FUEL);
     }
-    e.load_state(e.live_state[r.order[0]][0]);
+    e.load_state(e.live_state[r.order[0]][0] & !ARGS);
     if crate::run::helpers::PROFILE {
         // Count region executions in `cpu.jit_runs`.
         let at = e.cpu + offset_of!(Cpu, jit_runs) as u32;
@@ -375,12 +381,13 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
     c.append(&body);
     c.op(0x0b);
     e.c = c;
-    for (k, set) in std::mem::take(&mut e.cold).into_iter().enumerate() {
+    for (k, (set, missing)) in std::mem::take(&mut e.cold).into_iter().enumerate() {
         e.c.get(U);
         e.c.i64(k as i64);
         e.c.op(I64_EQ);
         e.c.ops(&[0x04, VOID]);
-        e.store_state(set);
+        e.store_state(set & !ARGS);
+        e.load_state(missing);
         e.c.br(1);
         e.c.op(0x0b);
     }
@@ -388,6 +395,21 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
     e.exit_sequence();
     e.c.op(0x0b);
     Compiled { func: function(LOCALS, &e.c), keep: e.keep }
+}
+
+/// Push the arguments for the next region besides the fuel, from the `valid` locals or memory.
+fn push_args(c: &mut Code, cpu: u32, valid: u64) {
+    c.2.off = true;
+    for (k, r) in ARG_REGS.into_iter().enumerate() {
+        let l = R + k as u32;
+        if valid >> l & 1 != 0 {
+            c.get(l);
+        } else {
+            c.i32(0);
+            c.mem(0x29, cpu + offset_of!(Cpu, regs) as u32 + r as u32 * 8);
+        }
+    }
+    c.2.off = false;
 }
 
 /// `(flags read, flags overwritten)` for liveness; unknown instructions read everything.
@@ -480,6 +502,8 @@ impl Emit<'_> {
     fn solve_state(&mut self) {
         let r = self.r;
         let inner = |b: usize| r.blocks[b].succs().into_iter().filter_map(move |s| r.target(s)).filter(move |t| r.internal(b, *t));
+        // Memory does not have the arguments yet.
+        self.dirty[r.order[0]].0 |= ARGS;
         let mut changed = true;
         while changed {
             changed = false;
@@ -616,13 +640,13 @@ impl Emit<'_> {
     }
     /// Go to the shared exit sequence, which uses NEXT and, unless ST says to stop, TI.
     fn leave(&mut self) {
-        self.spill_state();
+        self.hand_over();
         let d = self.depth(Label::Exit);
         self.c.br(d);
     }
     /// The same for unusual cases, with less code here.
     fn leave_cold(&mut self) {
-        let set = self.stored();
+        let set = (self.stored(), ARGS & !self.c.2.valid);
         let k = self.cold.iter().position(|s| *s == set).unwrap_or_else(|| {
             self.cold.push(set);
             self.cold.len() - 1
@@ -658,7 +682,7 @@ impl Emit<'_> {
     /// Leaves for NEXT in the usual way if that is not possible.
     fn call_next(&mut self) {
         let ret = self.next;
-        self.spill_state();
+        self.hand_over();
         let (cpu, jc) = (self.cpu, self.cpu + offset_of!(Cpu, jc) as u32 + jc_offset(self.user));
         let calls = cpu + offset_of!(Cpu, calls) as u32;
         self.c.ops(&[0x02, VOID, 0x02, VOID]);
@@ -718,6 +742,7 @@ impl Emit<'_> {
         c.mem(0x28, jc + 12);
         c.get(FUEL);
         c.op(I32_OR);
+        push_args(c, cpu, ARGS);
         c.get(TI);
         c.mem(0x28, jc + 8);
         c.ops(&[0x11, 0, 0]);
@@ -843,6 +868,9 @@ impl Emit<'_> {
         self.c.2.base = self.c.2.depth;
         self.c.2.dirty = self.dirty[b].0;
         self.c.2.valid = self.live_state[b][0];
+        if b == self.r.order[0] && !self.r.loop_head[b] {
+            self.c.2.valid |= ARGS;
+        }
         if self.r.loop_head[b] {
             self.forget_syms();
         } else if self.r.merge[b] {
@@ -947,10 +975,10 @@ impl Emit<'_> {
     /// Load the given state from memory.
     fn load_state(&mut self, set: u64) {
         self.c.2.off = true;
-        for r in (0..16).filter(|r| set >> (R + r) & 1 != 0) {
+        for r in (0..16).filter(|r| set >> (R + PLACE[*r as usize]) & 1 != 0) {
             self.c.i32(0);
             self.c.mem(0x29, self.cpu + offset_of!(Cpu, regs) as u32 + r * 8);
-            self.c.set(R + r);
+            self.c.set(R + PLACE[r as usize]);
         }
         for x in (0..16).filter(|x| set >> (X + x) & 1 != 0) {
             self.c.i32(0);
@@ -988,11 +1016,17 @@ impl Emit<'_> {
         let set = self.stored();
         self.store_state(set);
     }
+    /// Bring everything up to date for the next region: the arguments in locals, the rest in memory.
+    fn hand_over(&mut self) {
+        let set = self.stored();
+        self.store_state(set & !ARGS);
+        self.load_state(ARGS & !self.c.2.valid);
+    }
     fn store_state(&mut self, set: u64) {
         self.c.2.off = true;
-        for r in (0..16).filter(|r| set >> (R + r) & 1 != 0) {
+        for r in (0..16).filter(|r| set >> (R + PLACE[*r as usize]) & 1 != 0) {
             self.c.i32(0);
-            self.c.get(R + r);
+            self.c.get(R + PLACE[r as usize]);
             self.c.mem(0x37, self.cpu + offset_of!(Cpu, regs) as u32 + r * 8);
         }
         for x in (0..16).filter(|x| set >> (X + x) & 1 != 0) {
@@ -1023,13 +1057,15 @@ impl Emit<'_> {
             c.i32(0);
             c.get(FUEL);
             c.mem(0x36, cpu + offset_of!(Cpu, fuel) as u32);
-            c.i32(ST_NEXT);
-            c.ops(&[0x0f, 0x0b]);
+            self.store_state(ARGS);
+            self.c.i32(ST_NEXT);
+            self.c.ops(&[0x0f, 0x0b]);
         }
         let table = cpu
             + offset_of!(Cpu, jc) as u32
             + jc_offset(self.user);
-        self.dispatch(Some(table));
+        self.dispatch(Some(table), ARGS);
+        self.store_state(ARGS);
         let c = &mut self.c;
         c.i32(0);
         c.get(NEXT);
@@ -1043,7 +1079,9 @@ impl Emit<'_> {
     /// Tail-call the region for NEXT through the jump cache at `table`, or TBL if not
     /// constant, starting from the slot in TI, if it is cached, fuel
     /// remains and nothing needs the dispatcher's attention. Falls through otherwise.
-    fn dispatch(&mut self, table: Option<u32>) {
+    /// Arguments that are not in the `valid` locals are in memory.
+    fn dispatch(&mut self, table: Option<u32>, valid: u64) {
+        let cpu = self.cpu;
         let c = &mut self.c;
         c.get(FUEL);
         c.i32(1);
@@ -1080,6 +1118,7 @@ impl Emit<'_> {
             entry(c, 0x28, 12);
             c.get(FUEL);
             c.op(I32_OR);
+            push_args(c, cpu, valid);
             entry(c, 0x28, 8);
             c.ops(&[0x13, 0, 0, 0x0b]);
         }
@@ -1118,7 +1157,7 @@ impl Emit<'_> {
             self.c.select();
             self.c.set(TBL);
             self.hash_next(None);
-            self.dispatch(None);
+            self.dispatch(None, 0);
         } else if leave {
             self.c.op(0x1a);
         } else {
@@ -1147,11 +1186,11 @@ impl Emit<'_> {
     }
 
     fn use_r(&mut self, r: u8) -> u32 {
-        R + r as u32
+        R + PLACE[r as usize]
     }
     fn def_r(&mut self, r: u8) -> u32 {
         self.syms[r as usize] = self.fresh();
-        R + r as u32
+        R + PLACE[r as usize]
     }
     fn xget(&mut self, x: u8) {
         self.c.get(X + x as u32);
@@ -2704,7 +2743,7 @@ impl Emit<'_> {
         self.spill_state();
         let table = self.cpu + offset_of!(Cpu, jc) as u32 + jc_offset(user);
         self.hash_next(Some(user));
-        self.dispatch(Some(table));
+        self.dispatch(Some(table), self.c.2.valid);
         self.c.i32(0);
         self.c.get(NEXT);
         self.c.mem(0x37, self.cpu + offset_of!(Cpu, rip) as u32);

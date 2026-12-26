@@ -588,7 +588,7 @@ impl Cpu {
                 // Come back soon when an interrupt is waiting for the guest to enable them.
                 let fuel = if pending { credit.min(100) } else { credit };
                 (self.calls, self.expect) = (0, !0);
-                let status = enter(func, fuel | entry as i32);
+                let status = enter(func, fuel | entry as i32, &self.regs);
                 credit -= fuel - self.fuel;
                 cache.last_status = status;
                 credit -= 1;
@@ -617,13 +617,14 @@ impl Cpu {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn enter(func: u32, fuel: i32) -> i32 {
+pub fn enter(func: u32, fuel: i32, regs: &[u64; 16]) -> i32 {
     // On wasm32 a function pointer is an index into the table the regions are added to.
-    let f: extern "C" fn(i32) -> i32 = unsafe { std::mem::transmute(func as usize) };
-    f(fuel)
+    let f: extern "C" fn(i32, u64, u64, u64, u64) -> i32 = unsafe { std::mem::transmute(func as usize) };
+    let [a, b, c, d] = crate::jit::ARG_REGS.map(|r| regs[r]);
+    f(fuel, a, b, c, d)
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn enter(_: u32, _: i32) -> i32 {
+pub fn enter(_: u32, _: i32, _: &[u64; 16]) -> i32 {
     unreachable!("compiled regions only run on wasm")
 }
 
