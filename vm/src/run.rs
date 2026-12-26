@@ -91,15 +91,28 @@ pub struct Stats {
 
 /// The jump cache entries of one address space, to be put back when it runs again: switching
 /// clears the user half, since page tables may have changed meanwhile.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Space {
     cr3: u64,
     /// Virtual and physical address and generation of the pages the entries depend on.
     pages: Vec<(u64, u64, u32)>,
     /// RIP, function, entry, and a bit for each page.
     jumps: Vec<(u64, u32, u32, u64)>,
+    /// The working set: those of `jumps` asked for lately. Only they are put back at once.
+    active: Vec<u16>,
+    /// How often this was put back, and the pages checked the last time.
+    turns: u32,
+    checked: u64,
 }
 impl Space {
+    /// Find an entry that was not put back, and make it part of the working set.
+    fn wanted(&mut self, rip: u64) -> Option<(u64, u32, u32, u64)> {
+        let k = self.jumps.iter().position(|j| j.0 == rip)?;
+        if !self.active.contains(&(k as u16)) {
+            self.active.push(k as u16);
+        }
+        Some(self.jumps[k])
+    }
     fn add(&mut self, rip: u64, func: u32, entry: u32, pages: &[(u64, u64, u32)]) {
         let mut mask = 0;
         for p in pages {
@@ -113,12 +126,16 @@ impl Space {
             mask |= 1 << k;
         }
         if self.jumps.len() < MAX_JUMPS && !self.jumps.iter().any(|j| j.0 == rip && j.1 == func) {
+            self.active.push(self.jumps.len() as u16);
             self.jumps.push((rip, func, entry, mask));
+            self.checked |= mask;
         }
     }
 }
 const SPACES: usize = 8;
 const MAX_JUMPS: usize = 512;
+/// Turns of an address space after which its working set is found afresh.
+const TURNS: u32 = 64;
 
 pub struct BlockCache {
     /// Most recently used first; the first is the current one since `epoch`.
@@ -496,6 +513,15 @@ impl Cpu {
                 }
             }
         }
+        if user {
+            let mut space = std::mem::take(&mut cache.spaces[0]);
+            let found = space.wanted(rip).filter(|j| self.check_pages(&mut space, j.3));
+            cache.spaces[0] = space;
+            if let Some((_, func, entry, _)) = found {
+                self.cache_jump(rip, func, entry, &[]);
+                return Some((func, entry));
+            }
+        }
         helpers::event(5);
         let list = cache.regions.get(&(pa, rip, user))?;
         helpers::event(6);
@@ -514,6 +540,23 @@ impl Cpu {
         Some((r.func, n << 16))
     }
 
+    /// Check that the pages `need` of `space` are still mapped and unchanged, unless that is known.
+    fn check_pages(&mut self, space: &mut Space, need: u64) -> bool {
+        let cr2 = self.cr2;
+        for (k, &(va, pa, gen)) in space.pages.iter().enumerate() {
+            if need & !space.checked & 1 << k != 0
+                && self.mem.page_gen[(pa / PAGE) as usize] == gen
+                && self.fetch_pa(va).is_ok_and(|p| p == pa)
+            {
+                space.checked |= 1 << k;
+                self.jc_pages[1].insert(va);
+            }
+        }
+        self.cr2 = cr2;
+        let all = if space.pages.len() == 64 { !0 } else { (1 << space.pages.len()) - 1 };
+        need & all & !space.checked == 0
+    }
+
     /// The user half of the jump cache was cleared: put back what this address space, or else
     /// the one before it, last used, as far as the code is still mapped and unchanged.
     fn restore_jumps(&mut self, cache: &mut BlockCache) {
@@ -522,31 +565,31 @@ impl Cpu {
         let mut space = match known {
             Some(k) => cache.spaces.remove(k),
             // After a fork the child runs the same code.
-            None => cache.spaces.first().map(|s| Space { cr3: self.cr3, pages: s.pages.clone(), jumps: s.jumps.clone() }).unwrap_or(Space { cr3: self.cr3, ..Default::default() }),
+            None => cache.spaces.first().map(|s| Space { cr3: self.cr3, ..s.clone() }).unwrap_or(Space { cr3: self.cr3, ..Default::default() }),
         };
-        let cr2 = self.cr2;
-        let mut ok = 0u64;
-        for (k, &(va, pa, gen)) in space.pages.iter().enumerate() {
-            let same = self.mem.page_gen[(pa / PAGE) as usize] == gen && self.fetch_pa(va).is_ok_and(|p| p == pa);
-            ok |= (same as u64) << k;
+        space.turns += 1;
+        if space.turns % TURNS == 0 {
+            space.active.clear();
         }
-        self.cr2 = cr2;
-        for (k, p) in space.pages.iter().enumerate() {
-            if ok >> k & 1 != 0 {
-                self.jc_pages[1].insert(p.0);
-            }
-        }
-        if ok.count_ones() as usize != space.pages.len() {
+        space.checked = 0;
+        let need = space.active.iter().fold(0, |n, k| n | space.jumps[*k as usize].3);
+        if !self.check_pages(&mut space, need) {
             // Start over with what is left, or changed pages would pile up.
-            let old = std::mem::take(&mut space.pages);
-            for j in std::mem::take(&mut space.jumps) {
-                if j.3 & !ok == 0 {
-                    let pages: Vec<_> = (0..old.len()).filter(|k| j.3 >> k & 1 != 0).map(|k| old[k]).collect();
+            self.check_pages(&mut space, !0);
+            let old = std::mem::take(&mut space);
+            space = Space { cr3: old.cr3, turns: old.turns, ..Default::default() };
+            for (n, j) in old.jumps.iter().enumerate() {
+                if j.3 & !old.checked == 0 {
+                    let pages: Vec<_> = (0..old.pages.len()).filter(|k| j.3 >> k & 1 != 0).map(|k| old.pages[k]).collect();
                     space.add(j.0, j.1, j.2, &pages);
+                    if !old.active.contains(&(n as u16)) {
+                        space.active.pop();
+                    }
                 }
             }
         }
-        for &(rip, func, entry, _) in &space.jumps {
+        for k in &space.active {
+            let (rip, func, entry, _) = space.jumps[*k as usize];
             self.cache_jump(rip, func, entry, &[]);
         }
         cache.spaces.insert(0, space);
