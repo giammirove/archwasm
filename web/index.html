@@ -18,7 +18,7 @@
   .touch #term { padding: 0 4px; touch-action: none; }
   .touch #bar { font-size: 11px; }
 </style>
-<div id="bar"><span id="status">loading…</span><span id="buttons"><button id="restart">restart</button> <button id="erase">erase</button></span></div>
+<div id="bar"><span id="status">loading…</span><span id="buttons"><button id="fit" title="Fill the window. Use it at a shell prompt: it types a command." hidden>fit width</button> <button id="restart">restart</button> <button id="erase">erase</button></span></div>
 <div id="term"></div>
 <div id="keys"></div>
 <script src="xterm.js"></script>
@@ -42,7 +42,18 @@
   }
   const term = new Terminal({ ...size, scrollback: 5000, ...(touch && { fontSize: 11, fontFamily: 'monospace' }) });
   term.open(document.getElementById('term'));
+  // On computers, fill the width of the window.
+  const fitting = () => {
+    const cell = term.element.querySelector('.xterm-screen').offsetWidth / term.cols;
+    const scrollbar = 14, padding = 20;
+    return cell ? Math.max(40, Math.floor((document.documentElement.clientWidth - padding - scrollbar) / cell)) : term.cols;
+  };
+  if (!touch) term.resize(fitting(), term.rows);
   term.focus();
+  // A serial line cannot tell the guest about a new size, so later changes take a command.
+  const fit = document.getElementById('fit');
+  const offerFit = () => { fit.hidden = touch || fitting() === term.cols; };
+  addEventListener('resize', offerFit);
   // The machine goes on where the last visit stopped.
   // ?ram= sets the memory in MB; ?nosave starts from the original image and forgets all changes; ?append= adds kernel options.
   const query = new URLSearchParams(location.search);
@@ -54,6 +65,7 @@
     if (data.resumed) {
       begun = true;
       if (data.terminal) term.resize(data.terminal.cols, data.terminal.rows);
+      offerFit();
       status.textContent = `${data.terminal ? 'continued where you left off' : 'running; you are root'}. ${disk}`;
       // The terminal must not answer questions that programs asked it back then.
       replaying = true;
@@ -83,6 +95,13 @@
   window.arch = { term, worker }; // for scripts/tests
   const enc = new TextEncoder();
   const send = (s) => worker.postMessage({ input: enc.encode(s) });
+  fit.onclick = () => {
+    term.resize(fitting(), term.rows);
+    worker.postMessage({ terminal: { cols: term.cols, rows: term.rows } });
+    send(`\x15 stty rows ${term.rows} cols ${term.cols}\r`);
+    offerFit();
+    term.focus();
+  };
   let ctrl = null; // the Ctrl button while it waits for a letter
   const release = () => { ctrl?.classList.remove('on'); ctrl = null; };
   term.onData((s) => {

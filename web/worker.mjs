@@ -253,7 +253,8 @@ onmessage = ({ data }) => {
   else if (data.input) {
     saver?.active();
     machine ? machine.input(data.input) : early.push(data.input);
-  } else if (data.save) {
+  } else if (data.terminal) size = data.terminal;
+  else if (data.save) {
     try { if (machine) saver?.now(); } catch (e) { warn(`The machine could not be saved: ${e.message}`); }
   } else if (data.restart || data.erase) quit(data.erase).catch((e) => warn(`That did not work: ${e.message}`));
   else if (data.start) start(data.start).catch((e) => {
