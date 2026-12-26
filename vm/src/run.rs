@@ -137,7 +137,7 @@ impl Space {
 /// (ns) with little to compile; each region compiled counts against that time.
 const RENEW: u32 = 500;
 const SETTLED: u64 = 500_000_000;
-const UNSETTLED: u64 = 10_000_000;
+const UNSETTLED: u64 = 2_000_000;
 const SPACES: usize = 8;
 const MAX_JUMPS: usize = 512;
 /// Turns of an address space after which its working set is found afresh.
