@@ -80,6 +80,7 @@ region_helpers! {
     jit_st(va: u64, size: i32, v: u64) -> i32 = helpers::st;
     jit_ld128(va: u64) -> i32 = helpers::ld128;
     jit_st128(va: u64) -> i32 = helpers::st128;
+    jit_reach(va: u64, what: i32) -> u64 = helpers::reach;
     jit_exec(i: *const vm::decode::Insn, at: u64) -> i32 = helpers::exec;
 }
 #[no_mangle]

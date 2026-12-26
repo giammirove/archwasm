@@ -26,11 +26,11 @@ static void pingpong(int n) {
   close(a[1]); close(b[0]); waitpid(p, 0, 0); }
 static void fork_(int n) { while (n--) { pid_t p = fork(); if (!p) _exit(0); waitpid(p, 0, 0); } }
 static void exec_(int n) { while (n--) { pid_t p = fork(); if (!p) { execl(self, self, "exit", (char *)0); _exit(1); } waitpid(p, 0, 0); } }
-int main(int c, char **v) { // kernel [exit | NAME]
+int main(int c, char **v) { // kernel [exit | NAME [TIMES AS MANY]]
   if (c > 1 && !strcmp(v[1], "exit")) return 0;
   self = "/proc/self/exe"; zero = open("/dev/zero", O_RDONLY);
   struct { const char *name; void (*f)(int); int n; } t[] = { {"getppid", getppid_, 200000}, {"read64", read64, 200000}, {"open+close", openclose, 20000},
     {"page-fault", fault, 20480}, {"pipe-pingpong", pingpong, 5000}, {"fork+wait", fork_, 500}, {"fork+exec+wait", exec_, 200} };
-  for (int i = 0; i < 7; i++) { double best = 1e18; if (c > 1 && strcmp(v[1], t[i].name)) continue;
+  for (int i = 0; i < 7; i++) { double best = 1e18; if (c > 1 && strcmp(v[1], t[i].name)) continue; if (c > 2) t[i].n *= atoi(v[2]);
     for (int r = 0; r < 5; r++) { double s = now(); t[i].f(t[i].n); s = (now() - s) / t[i].n; if (s < best) best = s; }
     printf("%s %.0f\n", t[i].name, best); fflush(stdout); } }

@@ -14,6 +14,9 @@ pub struct Mem {
     /// Pages written since `take_dirty` returned them. Writes that hit the TLB are not seen, so
     /// a page counts as written once it gets a write entry.
     pub dirty: Vec<bool>,
+    /// 1 for pages that compiled kernel code may write without telling anybody: already dirty
+    /// and without translated code.
+    pub open: Vec<u8>,
 }
 
 macro_rules! rw {
@@ -43,7 +46,7 @@ impl Mem {
         let ram = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ram.is_null(), "cannot allocate guest RAM");
         let pages = (size / PAGE) as usize;
-        Mem { ram, size, page_gen: vec![0; pages], code_page: vec![0; pages], code_dirty: false, dirty: vec![false; pages] }
+        Mem { ram, size, page_gen: vec![0; pages], code_page: vec![0; pages], code_dirty: false, dirty: vec![false; pages], open: vec![0; pages] }
     }
 
     rw!(r8, w8, u8);
@@ -68,6 +71,13 @@ impl Mem {
         }
     }
 
+    /// Note that code was translated from this page. Returns whether that is new, in which case
+    /// the TLB's write entries must go.
+    pub fn mark_code(&mut self, page: usize) -> bool {
+        self.open[page] = 0;
+        std::mem::replace(&mut self.code_page[page], 1) == 0
+    }
+
     /// Collect up to `out.len()` written pages and forget that they were. The caller must drop
     /// the TLB's write entries before the guest continues.
     pub fn take_dirty(&mut self, out: &mut [u32]) -> usize {
@@ -78,6 +88,7 @@ impl Mem {
                     break;
                 }
                 *d = false;
+                self.open[p] = 0;
                 out[n] = p as u32;
                 n += 1;
             }

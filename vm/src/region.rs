@@ -25,6 +25,10 @@ pub struct History {
     pub ran: HashSet<u64>,
     /// Where indirect jumps went, and how often.
     pub jumps: HashMap<u64, Vec<(u64, u32)>>,
+    /// The lowest numbered kernel area each memory operand of the kernel was in, or `AREAS`.
+    pub areas: HashMap<u64, u8>,
+    /// Kernel instructions that have run on a stack outside RAM: the kernel's way in and out.
+    pub odd_stack: HashSet<u64>,
 }
 
 /// A code address within one inlined activation. Context 0 is the region's own function.

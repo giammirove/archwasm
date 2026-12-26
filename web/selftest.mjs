@@ -1,7 +1,7 @@
 // Compare compiled code with the interpreter: node web/selftest.mjs FILE [ROUNDS]
 import { readFileSync } from 'node:fs';
 import { regionLoader } from './machine.mjs';
-const core = readFileSync(new URL('../target/wasm32-unknown-unknown/release/archwasm.wasm', import.meta.url));
+const core = readFileSync(process.env.CORE ?? new URL('../target/wasm32-unknown-unknown/release/archwasm.wasm', import.meta.url));
 const list = readFileSync(process.argv[2]);
 let ex, count = 0;
 const host = new Proxy({

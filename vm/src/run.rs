@@ -202,9 +202,10 @@ impl Cpu {
         }
     }
 
-    /// Interpret one basic block.
+    /// Interpret one basic block. `compiled`: only because compiled code could not go on here,
+    /// so there is no point in compiling it again.
     #[inline]
-    pub fn step_block(&mut self, cache: &mut BlockCache) {
+    pub fn step_block(&mut self, cache: &mut BlockCache, compiled: bool) {
         self.shadow = false;
         let pa = match self.fetch_pa(self.rip) {
             Ok(pa) => pa,
@@ -215,16 +216,15 @@ impl Cpu {
         let gen = self.mem.page_gen.get(pfn).copied().unwrap_or(0);
         if !matches!(slot, Some(s) if s.pa == pa && s.gen == gen) {
             let code = self.decode_block(pa);
-            if !code.is_empty() && self.mem.code_page[pfn] == 0 {
-                self.mem.code_page[pfn] = 1;
+            if !code.is_empty() && self.mem.mark_code(pfn) {
                 self.tlb.flush_writes();
             }
             cache.history.ran.insert(pa);
             *slot = Some(Slot { pa, gen, heat: 0, code });
         }
         let slot = slot.as_mut().unwrap();
-        slot.heat += 1;
-        if slot.heat == HOT && self.compile.is_some() {
+        slot.heat += !compiled as u32;
+        if slot.heat == HOT && self.compile.is_some() && !compiled {
             // Start over: the same code may turn hot again at another virtual address.
             slot.heat = 0;
             return self.compile_region(cache, pa);
@@ -242,8 +242,20 @@ impl Cpu {
             return;
         }
         let mut start = 0;
+        let kernel = self.compile.is_some() && !self.user();
         for i in code.iter() {
             start = self.rip;
+            if kernel {
+                let at = pa & !(PAGE - 1) | start % PAGE;
+                if i.has_mem() {
+                    let area = Cpu::area_of(self.ea(i)) as u8;
+                    let known = cache.history.areas.entry(at).or_insert(area);
+                    *known = area.min(*known);
+                }
+                if Cpu::area_of(self.regs[4]) == crate::mmu::AREAS {
+                    cache.history.odd_stack.insert(at);
+                }
+            }
             self.rip = start.wrapping_add(i.len as u64);
             if let Err(e) = self.exec(i) {
                 self.rip = start;
@@ -279,9 +291,7 @@ impl Cpu {
         let Some(r) = crate::region::discover(self, rip, &cache.history) else { return };
         let mut fresh = false;
         for p in &r.pages {
-            let flag = &mut self.mem.code_page[(p.1 / PAGE) as usize];
-            fresh |= *flag == 0;
-            *flag = 1;
+            fresh |= self.mem.mark_code((p.1 / PAGE) as usize);
         }
         if fresh {
             self.tlb.flush_writes();
@@ -300,7 +310,8 @@ impl Cpu {
             (page.1 | va % PAGE, va)
         });
         let entries = entries.collect();
-        let out = crate::jit::compile(&r, self, user);
+        self.find_areas();
+        let out = crate::jit::compile(&r, self, user, &cache.history);
         cache.pending.push(Pending {
             key,
             covers: r.blocks.iter().map(|b| b.key.1).collect(),
@@ -416,7 +427,7 @@ impl Cpu {
                 self.shadow = false;
                 let func = if self.compile.is_none() { None } else { self.find_region(cache) };
                 let Some((func, entry)) = func else {
-                    self.step_block(cache);
+                    self.step_block(cache, false);
                     credit -= 20;
                     continue;
                 };
@@ -434,6 +445,10 @@ impl Cpu {
                 if status == ST_FAULT {
                     self.jit_fault = 0;
                     self.raise(self.jit_exc);
+                }
+                if status == ST_MISS {
+                    self.step_block(cache, true);
+                    credit -= 20;
                 }
             }
         }
@@ -485,11 +500,15 @@ pub mod helpers {
     /// `c` must be the live CPU; the same holds for every function here.
     pub unsafe fn ld(c: *mut Cpu, va: u64, size: i32) -> u64 {
         SLOW_MEM += PROFILE as u64;
-        (*c).ld_slow(va, size as u32).unwrap_or_else(|e| {
+        (*c).ld(va, size as u32).unwrap_or_else(|e| {
             (*c).jit_exc = e;
             (*c).jit_fault = 1;
             0
         })
+    }
+    /// See `Cpu::reach`; `what` is the length, plus 0x10000 for writing.
+    pub unsafe fn reach(c: *mut Cpu, va: u64, what: i32) -> u64 {
+        (*c).reach(va, what as u64 & 0xffff, what >> 16 != 0)
     }
     unsafe fn status(c: *mut Cpu, r: Res<()>) -> i32 {
         if let Err(e) = r {
@@ -500,14 +519,22 @@ pub mod helpers {
     }
     pub unsafe fn st(c: *mut Cpu, va: u64, size: i32, v: u64) -> i32 {
         SLOW_MEM += PROFILE as u64;
-        status(c, (*c).st_slow(va, size as u32, v))
+        let r = (*c).st(va, size as u32, v);
+        if r.is_ok() && va >> 63 != 0 {
+            (*c).open_page(va);
+        }
+        status(c, r)
     }
     pub unsafe fn ld128(c: *mut Cpu, va: u64) -> i32 {
         let r = (*c).ld128(va).map(|v| (*c).jit_tmp = v);
         status(c, r)
     }
     pub unsafe fn st128(c: *mut Cpu, va: u64) -> i32 {
-        status(c, (*c).st128(va, (*c).jit_tmp))
+        let r = (*c).st128(va, (*c).jit_tmp);
+        if r.is_ok() && va >> 63 != 0 {
+            (*c).open_page(va);
+        }
+        status(c, r)
     }
     /// Interpret one instruction; nonzero means it faulted and was redirected to a handler.
     pub unsafe fn exec(c: *mut Cpu, i: *const Insn, at: u64) -> i32 {

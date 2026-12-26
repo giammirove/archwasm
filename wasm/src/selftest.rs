@@ -122,7 +122,7 @@ pub unsafe extern "C" fn selftest(p: *mut u8, n: usize, rounds: u32, looped: u32
         }
         c.tlb.flush();
         let region = vm::region::discover(&mut c, CODE, &Default::default()).unwrap();
-        let out = vm::jit::compile(&region, &*c, true);
+        let out = vm::jit::compile(&region, &mut *c, true, &Default::default());
         let module = vm::jit::link(&[&out.func]);
         let func = compile(module.as_ptr(), module.len(), 1);
         let f: extern "C" fn(i32) -> i32 = std::mem::transmute(func as usize);

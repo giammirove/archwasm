@@ -49,6 +49,10 @@ pub struct Insn {
 }
 
 impl Insn {
+    /// Whether there is an explicit memory operand.
+    pub fn has_mem(&self) -> bool {
+        !self.rm_is_reg && (self.base != NOREG || self.index != NOREG || self.disp != 0)
+    }
     pub fn has_rex(&self) -> bool {
         self.rex != 0
     }

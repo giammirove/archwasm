@@ -11,7 +11,7 @@
 use crate::cpu::*;
 use crate::decode::*;
 use crate::flags::*;
-use crate::mmu::{Tlb, TlbEnt, RD, TLB_BITS, WR};
+use crate::mmu::{Area, IMAGE, Tlb, TlbEnt, RD, TLB_BITS, WR};
 use crate::region::*;
 use crate::wasm::*;
 use std::mem::offset_of;
@@ -59,6 +59,8 @@ pub fn jc_slot(rip: u64, user: bool) -> usize {
 pub const ST_NEXT: i32 = 0;
 pub const ST_FAULT: i32 = 1;
 pub const ST_POLL: i32 = 2;
+/// The instruction at `rip` needs the interpreter.
+pub const ST_MISS: i32 = 3;
 
 // Local variable numbering.
 const FUEL: u32 = 0;
@@ -89,6 +91,8 @@ const GROUP_LOCALS: usize = 6;
 /// every access in it down the slow path: in a bash loop, 256 bytes caused 20 million slow
 /// accesses and 14% more instructions, while 32 bytes broke even.
 const GROUP_SPAN: i64 = 32;
+/// The same in the kernel's fixed areas, where page boundaries do not matter; less than a page.
+const AREA_SPAN: i64 = 2048;
 const LOCALS: &[(u32, u8)] = &[(25, I64), (3, I32), (18, V128), (2, 0x7c), (1, I32), (1, I64), (GROUP_LOCALS as u32, I32)];
 
 const IMPORTS: &[(&str, &[u8], &[u8])] = &[
@@ -98,6 +102,7 @@ const IMPORTS: &[(&str, &[u8], &[u8])] = &[
     ("jit_st128", &[I64], &[I32]),
     ("jit_exec", &[I32, I64], &[I32]),
     ("jit_flags", &[I32, I64, I64], &[I64]),
+    ("jit_reach", &[I64, I32], &[I64]),
 ];
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
@@ -105,6 +110,7 @@ const F_LD128: u32 = 2;
 const F_ST128: u32 = 3;
 const F_EXEC: u32 = 4;
 const F_FLAGS: u32 = 5;
+const F_REACH: u32 = 6;
 
 /// What is statically known about how the current flags were produced.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,6 +151,8 @@ struct Group {
     lo: i64,
     hi: i64,
     write: bool,
+    /// Kernel area the accesses are expected in; without one they use the TLB.
+    area: Option<Area>,
     first: usize,
     last: usize,
     /// Local holding the host address of `lo`, if the group is worth one.
@@ -164,6 +172,12 @@ struct Emit<'a> {
     labels: Vec<Label>,
     cpu: u32,
     user: bool,
+    /// Kernel area the current instruction's memory operand was in so far, if usable.
+    area: Option<Area>,
+    /// The same for the stack.
+    stack_area: Option<Area>,
+    history: &'a History,
+    live_cpu: *mut Cpu,
     /// Whether SYSCALL and SYSRET are enabled.
     sce: bool,
     used_r: u32,
@@ -214,7 +228,7 @@ pub struct Compiled {
     pub keep: Vec<Box<Insn>>,
 }
 
-pub fn compile(r: &Region, cpu: *const Cpu, user: bool) -> Compiled {
+pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Compiled {
     let n = r.blocks.len();
     let mut e = Emit {
         c: Code::default(),
@@ -222,6 +236,10 @@ pub fn compile(r: &Region, cpu: *const Cpu, user: bool) -> Compiled {
         labels: vec![],
         cpu: cpu as usize as u32,
         user,
+        area: None,
+        stack_area: None,
+        history,
+        live_cpu: cpu,
         // SAFETY: the caller passes the live CPU.
         sce: unsafe { (*cpu).efer & 1 != 0 },
         used_r: 0,
@@ -536,6 +554,13 @@ impl Emit<'_> {
             self.at = *at;
             self.next = at.wrapping_add(i.len as u64);
             self.live = lives[k];
+            self.area = self.area_at(*at);
+            // Stacks are in RAM, except for the tiny ones on the way in and out of the kernel.
+            let odd = |pa| self.history.odd_stack.contains(&pa);
+            self.stack_area = if self.phys(*at).is_some_and(odd) { None } else { self.ram_area() };
+            if i.base == 4 {
+                self.area = self.stack_area;
+            }
             let before = self.syms;
             self.insn(i);
             self.track(i, &before);
@@ -944,12 +969,14 @@ impl Emit<'_> {
             };
         }
         let (id, lo) = (self.va.id, self.va.off);
+        let area = self.area;
+        let span = if area.is_some() { AREA_SPAN } else { GROUP_SPAN };
         let mut slot = usize::MAX;
         // Conditional accesses may not run, so nothing can rely on them, and they stay out.
         if let (Some(hi), true) = (lo.checked_add(size as i64), self.labels.len() == self.base_depth) {
             let fits = |g: &Group| {
                 let (l, h) = (g.lo.min(lo), g.hi.max(hi));
-                g.id == id && h.checked_sub(l).is_some_and(|d| d <= GROUP_SPAN)
+                g.id == id && g.area == area && h.checked_sub(l).is_some_and(|d| d <= span)
             };
             if let Some(k) = (self.block_groups..self.groups.len()).rev().find(|&k| fits(&self.groups[k])) {
                 let g = &mut self.groups[k];
@@ -960,7 +987,7 @@ impl Emit<'_> {
                 slot = k;
             } else {
                 slot = self.groups.len();
-                self.groups.push(Group { id, lo, hi, write, first: n, last: n, local: None });
+                self.groups.push(Group { id, lo, hi, write, area, first: n, last: n, local: None });
             }
         }
         self.accesses.push(slot);
@@ -1055,8 +1082,152 @@ impl Emit<'_> {
     fn store_op(&mut self, size: u32, off: u32) {
         self.c.mem(match size { 1 => 0x3c, 2 => 0x3d, 4 => 0x3e, _ => 0x37 }, off);
     }
+    /// Host address of the variable VA stands for, if it is a kernel variable.
+    fn variable(&mut self, size: u32) -> Option<(u32, u32)> {
+        if self.user || self.va.id != self.abs {
+            return None;
+        }
+        // SAFETY: the caller of `compile` passes the live CPU.
+        let c = unsafe { &mut *self.live_cpu };
+        let pa = c.image_pa(self.va.off as u64, size)?;
+        let open = c.mem.open.as_ptr() as usize as u32 + (pa / 4096) as u32;
+        Some((c.mem.ram as usize as u32 + pa as u32, open))
+    }
+    fn ram_area(&self) -> Option<Area> {
+        // SAFETY: as above.
+        Some(unsafe { (*self.live_cpu).areas[0] }).filter(|a| !self.user && a.bytes != 0)
+    }
+    fn phys(&self, at: u64) -> Option<u64> {
+        self.r.pages.iter().find(|p| p.0 == at & !4095).map(|p| p.1 | at & 4095)
+    }
+    fn area_at(&self, at: u64) -> Option<Area> {
+        if self.user {
+            return None;
+        }
+        let k = *self.history.areas.get(&self.phys(at)?)?;
+        // While the kernel starts, its first task and stack are in the image; those of all
+        // later tasks are not. The TLB copes with both.
+        if k as usize == IMAGE {
+            return None;
+        }
+        // SAFETY: as above.
+        unsafe { (*self.live_cpu).areas }.get(k as usize).copied().filter(|a| a.bytes != 0)
+    }
+    /// Host address of an area, and of the `open` flag of its first page.
+    fn area_host(&self, a: Area) -> (u32, u32) {
+        // SAFETY: as above.
+        let m = unsafe { &(*self.live_cpu).mem };
+        (m.ram as usize as u32 + a.pa as u32, m.open.as_ptr() as usize as u32 + (a.pa / 4096) as u32)
+    }
+    /// Make VA accessible if it is expected in a kernel area. Returns a local and an offset
+    /// that add up to its host address. Accesses in a group share one check.
+    fn reach(&mut self, size: u32, write: bool) -> Option<(u32, u32)> {
+        let a = self.area?;
+        let (ram, open) = self.area_host(a);
+        let (local, span, write, d) = match self.access(size, write) {
+            Access::Single => (None, size, write, 0),
+            Access::Lead(k) => {
+                let g = &self.groups[k];
+                (g.local, (g.hi - g.lo) as u32, g.write, self.va.off - g.lo)
+            }
+            Access::Reuse(k) => {
+                let g = &self.groups[k];
+                return Some((g.local.unwrap(), ram.wrapping_add((self.va.off - g.lo) as u32)));
+            }
+        };
+        let local = local.unwrap_or(TI);
+        let c = &mut self.c;
+        c.ops(&[0x02, VOID, 0x02, VOID]);
+        c.get(VA);
+        c.i64((a.va as i64).wrapping_add(d).wrapping_neg());
+        c.op(I64_ADD);
+        c.tee(GA);
+        c.i64((a.bytes - span as u64) as i64);
+        c.op(I64_GT_U);
+        c.hint(false);
+        c.br_if(0);
+        c.get(GA);
+        c.op(I32_WRAP);
+        c.set(local);
+        if write {
+            let flag = |c: &mut Code, off: u32| {
+                c.get(local);
+                if off != 0 {
+                    c.i32(off as i32);
+                    c.op(I32_ADD);
+                }
+                c.i32(12);
+                c.op(I32_SHR_U);
+                c.mem(0x2d, open);
+            };
+            flag(c, 0);
+            if span > 1 {
+                flag(c, span - 1);
+                c.op(I32_AND);
+            }
+            c.op(I32_EQZ);
+            c.hint(false);
+            c.br_if(0);
+        }
+        c.br(1);
+        c.op(0x0b);
+        // Somewhere else, or not written to before.
+        c.get(VA);
+        if d != 0 {
+            c.i64(-d);
+            c.op(I64_ADD);
+        }
+        c.i32((span | (write as u32) << 16) as i32);
+        c.call(F_REACH);
+        c.tee(GA);
+        c.op(I32_WRAP);
+        c.i32(ram as i32);
+        c.op(I32_SUB);
+        c.set(local);
+        c.get(GA);
+        c.op(I64_EQZ);
+        self.labels.push(Label::Plain);
+        self.unlikely(VOID);
+        self.c.i64(self.at as i64);
+        self.c.set(NEXT);
+        self.c.i32(ST_MISS);
+        self.c.set(ST);
+        self.leave();
+        self.end_if();
+        self.end_if();
+        Some((local, ram.wrapping_add(d as u32)))
+    }
+    /// Start a store to a kernel variable with local `v`; what follows, up to the end of the
+    /// block it opens, is for pages that have not been written to before.
+    fn write_variable(&mut self, size: u32, v: u32, (at, open): (u32, u32)) {
+        self.c.ops(&[0x02, VOID, 0x02, VOID]);
+        self.labels.push(Label::Plain);
+        let c = &mut self.c;
+        c.i32(0);
+        c.mem(0x2d, open);
+        c.op(I32_EQZ);
+        c.hint(false);
+        c.br_if(0);
+        c.i32(0);
+        c.get(v);
+        match size {
+            16 => c.simd_mem(11, at),
+            _ => c.mem(match size { 1 => 0x3c, 2 => 0x3d, 4 => 0x3e, _ => 0x37 }, at),
+        }
+        c.br(1);
+        c.op(0x0b);
+    }
+
     /// Load from VA, leaving a zero-extended i64.
     fn load(&mut self, size: u32) {
+        if let Some((at, _)) = self.variable(size) {
+            self.c.i32(0);
+            return self.load_op(size, at);
+        }
+        if let Some((local, off)) = self.reach(size, false) {
+            self.c.get(local);
+            return self.load_op(size, off);
+        }
         let off = self.hit(size, false, I64);
         self.load_op(size, off);
         self.begin_else();
@@ -1072,10 +1243,18 @@ impl Emit<'_> {
     }
     /// Store local `v` to VA.
     fn store(&mut self, size: u32, v: u32) {
-        let off = self.hit(size, true, VOID);
-        self.c.get(v);
-        self.store_op(size, off);
-        self.begin_else();
+        if let Some(at) = self.variable(size) {
+            self.write_variable(size, v, at);
+        } else if let Some((local, off)) = self.reach(size, true) {
+            self.c.get(local);
+            self.c.get(v);
+            return self.store_op(size, off);
+        } else {
+            let off = self.hit(size, true, VOID);
+            self.c.get(v);
+            self.store_op(size, off);
+            self.begin_else();
+        }
         self.c.get(VA);
         self.c.i32(size as i32);
         self.c.get(v);
@@ -1086,6 +1265,10 @@ impl Emit<'_> {
         self.end_if();
     }
     fn load128(&mut self) {
+        if let Some((local, off)) = self.reach(16, false) {
+            self.c.get(local);
+            return self.c.simd_mem(0, off);
+        }
         let off = self.hit(16, false, V128);
         self.c.simd_mem(0, off);
         self.begin_else();
@@ -1100,10 +1283,18 @@ impl Emit<'_> {
     }
     /// Store the v128 local `v` to VA.
     fn store128(&mut self, v: u32) {
-        let off = self.hit(16, true, VOID);
-        self.c.get(v);
-        self.c.simd_mem(11, off);
-        self.begin_else();
+        if let Some(at) = self.variable(16) {
+            self.write_variable(16, v, at);
+        } else if let Some((local, off)) = self.reach(16, true) {
+            self.c.get(local);
+            self.c.get(v);
+            return self.c.simd_mem(11, off);
+        } else {
+            let off = self.hit(16, true, VOID);
+            self.c.get(v);
+            self.c.simd_mem(11, off);
+            self.begin_else();
+        }
         self.c.i32(0);
         self.c.get(v);
         self.c.simd_mem(11, self.cpu + offset_of!(Cpu, jit_tmp) as u32);
@@ -1142,7 +1333,9 @@ impl Emit<'_> {
         self.c.set(VA);
         let s = self.syms[4];
         self.va = Sym { id: s.id, off: s.off.wrapping_sub(8) };
+        let area = std::mem::replace(&mut self.area, self.stack_area);
         self.store(8, v);
+        self.area = area;
         self.c.get(VA);
         let sp = self.def_r(4);
         self.c.set(sp);
@@ -1155,7 +1348,9 @@ impl Emit<'_> {
         self.c.set(VA);
         let s = self.syms[4];
         self.va = s;
+        let area = std::mem::replace(&mut self.area, self.stack_area);
         self.load(8);
+        self.area = area;
         self.c.set(v);
         self.c.get(sp);
         self.c.i64(8 + extra);

@@ -143,7 +143,116 @@ const G: u64 = 0x100;
 const NX: u64 = 1 << 63;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 
+/// Kernel address ranges that Linux maps to consecutive physical memory once and for all, on
+/// x86-64 without address randomisation: all of RAM, its own image, and the page descriptors.
+#[derive(Clone, Copy, Default, PartialEq)]
+#[repr(C)]
+pub struct Area {
+    pub va: u64,
+    pub pa: u64,
+    pub bytes: u64,
+}
+pub const AREAS: usize = 3;
+const AREA_BASES: [u64; AREAS] = [0xffff_8880_0000_0000, 0xffff_ffff_8000_0000, 0xffff_ea00_0000_0000];
+pub const IMAGE: usize = 1;
+const IMAGE_SIZE: u64 = 512 << 20;
+/// Bytes per page descriptor.
+const DESCRIPTOR: u64 = 64;
+
 impl Cpu {
+    /// See whether the kernel has set up its fixed mappings in the usual places. Compiled kernel
+    /// code then reaches memory in them without the TLB.
+    pub fn find_areas(&mut self) {
+        if self.areas[2].bytes != 0 || self.user() || self.rip < AREA_BASES[IMAGE] {
+            return;
+        }
+        let size = self.mem.size;
+        if self.areas[0].bytes == 0 {
+            if ![0, size - PAGE].into_iter().all(|pa| self.maps_to(AREA_BASES[0] + pa) == Some(pa)) {
+                return;
+            }
+            self.areas[0] = Area { va: AREA_BASES[0], pa: 0, bytes: size };
+            if self.maps_to(self.rip) == Some(self.rip - AREA_BASES[IMAGE]) {
+                self.areas[IMAGE] = Area { va: AREA_BASES[IMAGE], pa: 0, bytes: size.min(IMAGE_SIZE) };
+            }
+        }
+        // The page descriptors come later. They are mapped by large pages.
+        let bytes = size / PAGE * DESCRIPTOR;
+        if let Some(pa) = self.maps_to(AREA_BASES[2]) {
+            let mut at = (0..bytes).step_by(2 << 20).chain([bytes - PAGE]);
+            if pa + bytes <= size && at.all(|o| self.maps_to(AREA_BASES[2] + o) == Some(pa + o)) {
+                self.areas[2] = Area { va: AREA_BASES[2], pa, bytes };
+            }
+        }
+    }
+    fn maps_to(&mut self, va: u64) -> Option<u64> {
+        let cr2 = self.cr2;
+        let r = self.walk(va, RD, false);
+        self.cr2 = cr2;
+        r.ok()
+    }
+    /// The area an address is in, or `AREAS`.
+    pub fn area_of(va: u64) -> usize {
+        match va {
+            0xffff_8880_0000_0000..0xffff_c880_0000_0000 => 0,
+            0xffff_ffff_8000_0000..0xffff_ffff_a000_0000 => IMAGE,
+            0xffff_ea00_0000_0000..0xffff_eb00_0000_0000 => 2,
+            _ => AREAS,
+        }
+    }
+    /// Physical address of a kernel variable.
+    pub fn image_pa(&mut self, va: u64, size: u32) -> Option<u64> {
+        let pa = va.checked_sub(self.areas[IMAGE].va)?;
+        let inside = pa + size as u64 <= self.areas[IMAGE].bytes && pa % PAGE + size as u64 <= PAGE;
+        (inside && self.maps_to(va) == Some(pa)).then_some(pa)
+    }
+    /// Host address of `span` bytes (less than a page) that are consecutive in physical memory
+    /// too, ready for reading or writing, or 0 if the interpreter must sort it out.
+    pub fn reach(&mut self, va: u64, span: u64, write: bool) -> u64 {
+        let last = va.wrapping_add(span - 1);
+        let area = self.areas.get(Self::area_of(va)).filter(|a| last.wrapping_sub(a.va) < a.bytes);
+        let (a, b) = if let Some(area) = area {
+            let pa = area.pa + (va - area.va);
+            (pa, pa + span - 1)
+        } else {
+            let cr2 = self.cr2;
+            let acc = if write { WR } else { RD };
+            let first = self.translate(va, acc);
+            let end = match first {
+                Ok(pa) if va / PAGE == last / PAGE => Ok(pa + span - 1),
+                _ => self.translate(last, acc),
+            };
+            self.cr2 = cr2;
+            let (Ok(a), Ok(b)) = (first, end) else { return 0 };
+            (a, b)
+        };
+        if b != a + span - 1 || b >= self.mem.size {
+            return 0;
+        }
+        if write {
+            for p in [a / PAGE, b / PAGE] {
+                if self.mem.code_page[p as usize] != 0 {
+                    return 0;
+                }
+                self.mem.dirty[p as usize] = true;
+                self.mem.open[p as usize] = 1;
+            }
+        }
+        self.mem.ram as u64 + a
+    }
+    /// After a successful write by a kernel address: let the next ones go directly.
+    pub fn open_page(&mut self, va: u64) {
+        let Some(a) = self.areas.get(Self::area_of(va)) else { return };
+        let off = va.wrapping_sub(a.va);
+        if off < a.bytes {
+            let p = ((a.pa + off) / PAGE) as usize;
+            if self.mem.code_page[p] == 0 {
+                self.mem.dirty[p] = true;
+                self.mem.open[p] = 1;
+            }
+        }
+    }
+
     fn page_fault(&mut self, va: u64, acc: usize, user: bool, present: bool) -> Exc {
         self.cr2 = va;
         let err = present as u32

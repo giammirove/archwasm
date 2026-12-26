@@ -118,6 +118,8 @@ pub struct Cpu {
     /// Forget all loaded modules.
     pub discard: Option<fn()>,
     pub fuel: i32,
+    /// See `find_areas`; unused ones are empty.
+    pub areas: [crate::mmu::Area; crate::mmu::AREAS],
     /// Set when a memory helper called from compiled code recorded `jit_exc`.
     pub jit_fault: u32,
     pub jit_exc: Exc,
@@ -176,6 +178,7 @@ impl Cpu {
             self.io(&mut s);
             self.bus.state(&mut s);
         }
+        self.areas = Default::default();
         self.tlb.flush();
         s.complete()
     }

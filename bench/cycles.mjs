@@ -9,6 +9,7 @@ import { openDisk } from '../web/disk.mjs';
 import { fileBase } from '../web/node-disk.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const ops = { getppid: 1e6, read64: 1e6, 'open+close': 1e5, 'page-fault': 102400, 'pipe-pingpong': 25000, 'fork+wait': 2500, 'fork+exec+wait': 1000 };
+const more = { getppid: 20, read64: 20, 'open+close': 10, 'page-fault': 10, 'pipe-pingpong': 5, 'fork+wait': 2, 'fork+exec+wait': 1 };
 const names = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(ops);
 let out = '';
 const m = await createMachine({
@@ -27,10 +28,10 @@ for (const n of names) {
   const p = spawn('perf', ['stat', '-x,', '-e', 'cpu_core/cycles/u,cpu_core/instructions/u,cpu_core/L1-icache-load-misses/u', '-p', String(process.pid)], { stdio: ['ignore', 'ignore', 'pipe'] });
   let e = ''; p.stderr.on('data', (d) => e += d);
   await new Promise((r) => setTimeout(r, 300));
-  await run(`/bench/kernel ${n}`);
+  await run(`/bench/kernel ${n} ${more[n]}`);
   const ns = /([\d]+)\s*$/m.exec(out.split('FINISHED')[0].trim())?.[1];
   p.kill('SIGINT'); await new Promise((r) => p.on('close', r));
-  const [c, i, l] = e.trim().split('\n').map((x) => parseFloat(x) / ops[n]);
+  const [c, i, l] = e.trim().split('\n').map((x) => parseFloat(x) / ops[n] / more[n]);
   console.log(`${n.padEnd(15)} ${String(Math.round(c)).padStart(9)} cycles ${String(Math.round(i)).padStart(9)} instructions ${l.toFixed(1).padStart(8)} icache misses ${ns.padStart(9)} ns`);
 }
 process.exit(0);
