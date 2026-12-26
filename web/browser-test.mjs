@@ -63,12 +63,12 @@ try {
   };
   const status = () => js("document.getElementById('status').textContent");
   const run = async (cmd, limit = 90000) => {
-    await js(`arch.term.clear(); arch.term.input(${JSON.stringify(`${cmd}; echo EN""D\n`)}); 0`);
+    await js(`arch.term.clear(); arch.term.input(${JSON.stringify(`${cmd}; echo EN""D\r`)}); 0`);
     const out = (await until(/^END$/m, limit, cmd)).split('\n').slice(1).filter((l) => l !== 'END').join('\n');
     console.log(out);
     return out;
   };
-  const type = (s) => js(`arch.term.input(${JSON.stringify(s)}); 0`);
+  const type = (s) => js(`arch.term.input(${JSON.stringify(s.replaceAll('\n', '\r'))}); 0`); // as the Enter key
   const login = async (what) => {
     await until(/login: *$/, 180000, `the login prompt ${what}`);
     await type('root\n');
@@ -86,6 +86,12 @@ try {
   await until(/^\s*\[root@\w+ ~\]# *$/, 60000, 'a clear screen');
   console.log(`first visit: shell after ${seconds(t0)}; page says: ${await status()}`);
   await run('systemctl is-system-running --wait; systemctl --failed --no-legend; date; stty size; free -m | head -2');
+  await type('clear; head -1 > /tmp/answer; echo got $(cat /tmp/answer).\n');
+  await sleep(1000);
+  await type('Yes\n');
+  await sleep(2000);
+  check(/^got Yes\.$/m.test(await screen()), 'programs understand the Enter key');
+  await type('\x03');
   await run('time pacman -Sy --noconfirm --noprogressbar tree', 300000);
 
   console.log('--- reload with programs running');

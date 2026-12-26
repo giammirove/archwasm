@@ -84,7 +84,9 @@ async function prepare(ramMb) {
       await new Promise((r) => setTimeout(r, 100));
     }
   };
-  const type = (s) => { text = ''; m.input(Buffer.from(s)); };
+  // End lines as the Enter key does. The login program sets up the terminal for what it gets, and
+  // after a \n programs would no longer understand Enter.
+  const type = (s) => { text = ''; m.input(Buffer.from(s.replaceAll('\n', '\r'))); };
   const login = async () => { type('root\n'); await until(/# $/, 'a shell'); };
   await until(/login: $/, 'the login prompt');
   await login();
