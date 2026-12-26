@@ -83,6 +83,7 @@ pub struct Stats {
     pub regions: u32,
     pub modules: u32,
     pub discards: u32,
+    pub renewals: u32,
     pub wasm_bytes: u64,
     pub compile_ns: u64,
     pub entries: u64,
@@ -132,6 +133,11 @@ impl Space {
         }
     }
 }
+/// Compile the kernel afresh once this many regions of it were compiled and the guest has then been busy this long
+/// (ns) with little to compile; each region compiled counts against that time.
+const RENEW: u32 = 500;
+const SETTLED: u64 = 500_000_000;
+const UNSETTLED: u64 = 10_000_000;
 const SPACES: usize = 8;
 const MAX_JUMPS: usize = 512;
 /// Turns of an address space after which its working set is found afresh.
@@ -156,6 +162,14 @@ pub struct BlockCache {
     again: HashMap<RegionKey, u32>,
     /// Bytes and modules loaded since the cache was last emptied.
     loaded: (u64, u32),
+    /// Regions compiled since starting over, and the ns the guest has been busy without
+    /// compiling much.
+    added: u32,
+    settled: u64,
+    /// How many must be added before the next time: as many as were compiled in `total` before.
+    /// Compiling the kernel afresh adds hundreds by itself, and must not lead to doing it again.
+    enough: u32,
+    total: u32,
     pub stats: Stats,
     last_status: i32,
     /// Profiling only: how often the dispatcher entered compiled code at each RIP, and the
@@ -176,6 +190,10 @@ impl BlockCache {
             cuts: HashMap::new(),
             again: HashMap::new(),
             loaded: (0, 0),
+            added: 0,
+            settled: 0,
+            enough: RENEW,
+            total: 0,
             stats: Stats::default(),
             last_status: 0,
             entry_rips: HashMap::new(),
@@ -275,6 +293,7 @@ impl Cpu {
     #[inline]
     pub fn step_block(&mut self, cache: &mut BlockCache, compiled: bool) {
         self.shadow = false;
+        let user = self.user();
         let pa = match self.fetch_pa(self.rip) {
             Ok(pa) => pa,
             Err(e) => return self.raise(e),
@@ -287,7 +306,7 @@ impl Cpu {
             if !code.is_empty() && self.mem.mark_code(pfn) {
                 self.tlb.flush_writes();
             }
-            cache.history.ran.insert(pa);
+            cache.history.ran[user as usize].insert(pa);
             // Blocks that keep evicting each other must get hot all the same.
             let heat = cache.evicted.remove(&(pa, gen)).unwrap_or(0);
             if let Some(old) = slot.replace(Slot { pa, gen, heat, code }) {
@@ -337,7 +356,7 @@ impl Cpu {
             }
         }
         if matches!(code.last(), Some(i) if i.op == 0xff && i.reg & 7 == 4) {
-            let seen = cache.history.jumps.entry(pa & !(PAGE - 1) | start % PAGE).or_default();
+            let seen = cache.history.jumps[user as usize].entry(pa & !(PAGE - 1) | start % PAGE).or_default();
             if let Some(s) = seen.iter_mut().find(|s| s.0 == self.rip) {
                 s.1 += 1;
             } else if seen.len() < 4 * crate::region::WAYS {
@@ -354,7 +373,7 @@ impl Cpu {
         }
         let rip = self.rip;
         for (key, site) in cache.cuts.remove(&pa).unwrap_or_default() {
-            if let Some(seen) = cache.history.jumps.get_mut(&site) {
+            if let Some(seen) = cache.history.jumps[user as usize].get_mut(&site) {
                 // The most recent target comes first.
                 let top = seen.iter().map(|s| s.1).max().unwrap_or(0) + 1;
                 seen.retain(|s| s.0 != rip);
@@ -418,6 +437,10 @@ impl Cpu {
             again,
         });
         cache.stats.compile_ns += self.bus.now_ns() - t0;
+        if !user {
+            cache.added += 1;
+            cache.settled = cache.settled.saturating_sub(UNSETTLED);
+        }
         if cache.pending.len() >= BATCH {
             self.load_regions(cache);
         }
@@ -434,17 +457,7 @@ impl Cpu {
             first = self.compile.unwrap()(&wasm, count);
         }
         if first == 0 {
-            // Nothing refers to compiled code here except these tables. Whatever is still in
-            // use soon gets hot again.
-            cache.regions.clear();
-            cache.spaces.clear();
-            cache.pending.clear();
-            cache.cuts.clear();
-            cache.again.clear();
-            cache.loaded = (0, 0);
-            cache.stats.discards += 1;
-            self.flush_regions(true, true);
-            return self.discard.unwrap()();
+            return self.discard_all(cache);
         }
         cache.loaded.0 += wasm.len() as u64;
         cache.loaded.1 += 1;
@@ -475,6 +488,47 @@ impl Cpu {
             }
         }
         cache.stats.compile_ns += self.bus.now_ns() - t0;
+    }
+
+    /// Drop all compiled code. Nothing refers to it except these tables. Whatever is still in use
+    /// soon gets hot again.
+    fn discard_all(&mut self, cache: &mut BlockCache) {
+        cache.regions.clear();
+        cache.spaces.clear();
+        cache.pending.clear();
+        cache.cuts.clear();
+        cache.again.clear();
+        cache.loaded = (0, 0);
+        cache.stats.discards += 1;
+        cache.added = 0;
+        cache.settled = 0;
+        self.flush_regions(true, true);
+        self.discard.unwrap()();
+    }
+
+    /// The guest was busy for `ns`. Regions hold all code that had run when they were compiled, much
+    /// of it for work that is long done, such as booting. So when the guest has settled on
+    /// something, forget what has run in the kernel and compile it afresh. Programs keep theirs:
+    /// it is seldom older than they are, and starting over took them 0.1 to 0.25 s. The
+    /// functions dropped here stay loaded until `discard_all`.
+    fn renew(&mut self, cache: &mut BlockCache, ns: u64) {
+        cache.settled += ns;
+        if cache.settled > SETTLED && cache.added > cache.enough {
+            cache.history.ran[0].clear();
+            cache.history.jumps[0].clear();
+            cache.evicted.clear();
+            cache.slots.iter_mut().for_each(|s| *s = None);
+            cache.regions.retain(|k, _| k.2);
+            cache.pending.retain(|p| p.key.2);
+            cache.cuts.values_mut().for_each(|l| l.retain(|c| c.0 .2));
+            cache.again.retain(|k, _| k.2);
+            cache.stats.renewals += 1;
+            cache.total += cache.added;
+            cache.enough = cache.total;
+            cache.added = 0;
+            cache.settled = 0;
+            self.flush_regions(true, false);
+        }
     }
 
     fn cache_jump(&mut self, rip: u64, func: u32, entry: u32, pages: &[(u64, u64, u32)]) {
@@ -599,6 +653,7 @@ impl Cpu {
     /// Run for up to `blocks` units of work, polling devices every so often.
     pub fn run(&mut self, cache: &mut BlockCache, blocks: u32) -> Stop {
         let mut left = blocks as i32;
+        let t0 = if self.compile.is_some() { self.bus.now_ns() } else { 0 };
         loop {
             let mut pending = self.bus.poll();
             if pending && self.take_irq() {
@@ -608,6 +663,10 @@ impl Cpu {
                 return Stop::Halted;
             }
             if left <= 0 {
+                if self.compile.is_some() {
+                    let ns = self.bus.now_ns() - t0;
+                    self.renew(cache, ns);
+                }
                 return Stop::Budget;
             }
             left -= 256;

@@ -31,10 +31,11 @@ const TABLE: u64 = 600;
 /// What the interpreter has seen of the code, by physical address.
 #[derive(Default)]
 pub struct History {
-    /// Blocks that have run.
-    pub ran: HashSet<u64>,
+    /// Blocks that have run, in the kernel and in programs.
+    pub ran: [HashSet<u64>; 2],
     /// Where indirect jumps went, and how often.
-    pub jumps: HashMap<u64, Vec<(u64, u32)>>,
+    /// Also kept apart for the kernel and programs.
+    pub jumps: [HashMap<u64, Vec<(u64, u32)>>; 2],
     /// The lowest numbered kernel area each memory operand of the kernel was in, or `AREAS`.
     pub areas: HashMap<u64, u8>,
     /// Kernel instructions that have run on a stack outside RAM: the kernel's way in and out.
@@ -206,12 +207,13 @@ impl Finder<'_> {
     }
     /// Whether the block at `va` has ever run, as far as is known.
     fn has_run(&mut self, va: u64) -> bool {
-        self.phys(va).is_some_and(|pa| self.history.ran.contains(&pa))
+        let user = self.c.user() as usize;
+        self.phys(va).is_some_and(|pa| self.history.ran[user].contains(&pa))
     }
     /// Recorded destinations of the indirect jump at `at`.
     fn switch(&mut self, at: Key) -> Option<Term> {
         let pa = self.phys(at.1)?;
-        let mut seen = self.history.jumps.get(&pa)?.clone();
+        let mut seen = self.history.jumps[self.c.user() as usize].get(&pa)?.clone();
         seen.sort_by_key(|s| std::cmp::Reverse(s.1));
         let mut to = [0; WAYS];
         to.iter_mut().take(self.max_ways).zip(seen).for_each(|(t, s)| *t = s.0);

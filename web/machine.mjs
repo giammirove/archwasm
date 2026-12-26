@@ -155,7 +155,7 @@ export async function createMachine({ core, kernel = new Uint8Array(0), now = 0,
   });
   return {
     exports: ex,
-    stats: () => Object.fromEntries(['regions', 'wasmBytes', 'compileMs', 'entries', 'interpretedBlocks', 'slowMem', 'regionRuns', 'modules', 'discards']
+    stats: () => Object.fromEntries(['regions', 'wasmBytes', 'compileMs', 'entries', 'interpretedBlocks', 'slowMem', 'regionRuns', 'modules', 'discards', 'renewals']
       .map((k, n) => [k, ex.stat(vm, n)])),
     /** Event counts; only in builds with the `profile` feature. */
     events: () => Object.fromEntries(['recompiledChangedCode', 'recompiledOtherVersion', 'recompiledOtherAddress',

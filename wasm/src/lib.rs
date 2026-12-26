@@ -259,6 +259,7 @@ pub unsafe extern "C" fn stat(vm: *mut Vm, n: u32) -> f64 {
         6 => (*vm).cpu.jit_runs as f64,
         7 => s.modules as f64,
         8 => s.discards as f64,
+        9 => s.renewals as f64,
         _ => helpers::FALLBACKS[(n - 0x1000) as usize & 0x3ff] as f64,
     }
 }
