@@ -4,7 +4,7 @@ use crate::flags::*;
 use crate::fpu::Fpu;
 use crate::jit::{JumpCache, JumpEnt};
 use crate::mem::Mem;
-use crate::mmu::{PageSet, Tlb};
+use crate::mmu::{Filled, PageSet, Tlb};
 use crate::state::{Field, Stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +131,8 @@ pub struct Cpu {
     pub jc: JumpCache,
     /// Virtual pages holding code of the regions in each half of `jc`, as a hashed set.
     pub jc_pages: [PageSet; 2],
+    /// Slots of each half in use.
+    pub jc_filled: [Filled<1024>; 2],
     pub mem: Mem,
     pub bus: Box<dyn Bus>,
 }
@@ -154,6 +156,7 @@ impl Cpu {
             (*p).jc.half(false).fill(JumpEnt::EMPTY);
             (*p).jc.half(true).fill(JumpEnt::EMPTY);
             (*p).jc_pages = [PageSet::NEW; 2];
+            (*p).jc_filled = [Filled::NEW; 2];
             let mut c = c.assume_init();
             c.mxcsr = 0x1f80;
             c.fpu.reset();

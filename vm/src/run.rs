@@ -425,6 +425,8 @@ impl Cpu {
             set[k ^ 1] = set[k];
         }
         set[k] = JumpEnt::new(rip, func, entry);
+        self.jc_filled[user as usize].add(k);
+        self.jc_filled[user as usize].add(k ^ 1);
     }
 
     /// Find a compiled region for the current RIP whose code is still mapped and unchanged.

@@ -25,15 +25,49 @@ pub const EX: usize = 2;
 
 /// Set of virtual pages, by page number modulo its size. Large enough that the kernel's
 /// thousand-odd code pages rarely collide with its data pages.
+/// Which entries of a table have been filled since it was last cleared, so that clearing it,
+/// as every switch between processes does, need not touch all of it.
+#[repr(C)]
+pub struct Filled<const N: usize> {
+    slots: [u16; N],
+    /// More than `N`: too many to list.
+    n: usize,
+}
+impl<const N: usize> Filled<N> {
+    pub const NEW: Self = Filled { slots: [0; N], n: 0 };
+    pub fn add(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(self.n) {
+            *s = slot as u16;
+        }
+        self.n = (self.n + 1).min(N + 1);
+    }
+    /// The filled entries, or None if that may be any. Starts over.
+    pub fn take(&mut self) -> Option<&[u16]> {
+        let n = std::mem::take(&mut self.n);
+        self.slots.get(..n)
+    }
+}
+
 #[repr(C)]
 pub struct PageSet {
     bits: [u64; 1024],
     empty: bool,
+    filled: Filled<128>,
 }
 impl PageSet {
-    pub const NEW: PageSet = PageSet { bits: [0; 1024], empty: true };
+    pub const NEW: PageSet = PageSet { bits: [0; 1024], empty: true, filled: Filled::NEW };
+    pub fn clear(&mut self) {
+        match self.filled.take() {
+            Some(l) => l.iter().for_each(|&w| self.bits[w as usize] = 0),
+            None => self.bits = [0; 1024],
+        }
+        self.empty = true;
+    }
     pub fn insert(&mut self, va: u64) {
         let n = (va / PAGE) as usize % (1024 * 64);
+        if self.bits[n / 64] == 0 {
+            self.filled.add(n / 64);
+        }
         self.bits[n / 64] |= 1 << (n % 64);
         self.empty = false;
     }
@@ -55,7 +89,10 @@ pub struct Tlb {
     global: [[u64; TLB_SIZE / 64]; 3],
     /// Whether the last page walk ended at a global page.
     walked_global: bool,
+    /// Entries that go with a CR3 write: `slot + TLB_SIZE * access`, plus `USER_ENTRY`.
+    filled: Filled<1024>,
 }
+const USER_ENTRY: usize = 1 << 15;
 
 const LARGE_RANGES: usize = 4;
 const NO_RANGE: (u64, u64) = (BAD, 0);
@@ -70,6 +107,7 @@ impl Tlb {
             large: [NO_RANGE; LARGE_RANGES],
             global: [[0; TLB_SIZE / 64]; 3],
             walked_global: false,
+            filled: Filled::NEW,
         }
     }
     pub fn flush(&mut self) {
@@ -77,12 +115,33 @@ impl Tlb {
         self.code = [[EMPTY; ITLB_SIZE]; 2];
         self.large = [NO_RANGE; LARGE_RANGES];
         self.global = [[0; TLB_SIZE / 64]; 3];
+        self.filled.n = 0;
+    }
+    fn note(&mut self, user: bool, acc: usize, slot: usize) {
+        if user || !self.walked_global {
+            self.filled.add(slot + TLB_SIZE * acc + if user { USER_ENTRY } else { 0 });
+        }
     }
     /// Flush everything but global pages, as a CR3 write does.
     pub fn flush_address_space(&mut self) {
+        let keep = |set: &[u64; TLB_SIZE / 64], k: usize| set[k / 64] >> (k % 64) & 1 != 0;
+        if let Some(filled) = self.filled.take() {
+            for &e in filled {
+                let e = e as usize;
+                let (user, acc, k) = (e & USER_ENTRY != 0, (e & !USER_ENTRY) / TLB_SIZE, e % TLB_SIZE);
+                // A global page may have taken the place since.
+                if user || !keep(&self.global[acc], k) {
+                    if acc == EX {
+                        self.code[user as usize][k] = EMPTY;
+                    } else {
+                        self.data[user as usize][acc][k] = EMPTY;
+                    }
+                }
+            }
+            return;
+        }
         self.data[1] = [[EMPTY; TLB_SIZE]; 2];
         self.code[1] = [EMPTY; ITLB_SIZE];
-        let keep = |set: &[u64; TLB_SIZE / 64], k: usize| set[k / 64] >> (k % 64) & 1 != 0;
         for acc in [RD, WR] {
             for (k, e) in self.data[0][acc].iter_mut().enumerate() {
                 if !keep(&self.global[acc], k) {
@@ -314,6 +373,7 @@ impl Cpu {
                 if !user {
                     self.tlb.set_global(acc, slot);
                 }
+                self.tlb.note(user, acc, slot);
             }
         }
         Ok(pa)
@@ -422,8 +482,12 @@ impl Cpu {
         for (k, flush) in [kernel, user].into_iter().enumerate() {
             if flush && !self.jc_pages[k].empty {
                 crate::run::helpers::event(11 + k);
-                self.jc.half(k == 1).fill(JumpEnt::EMPTY);
-                self.jc_pages[k] = PageSet::NEW;
+                let half = self.jc.half(k == 1);
+                match self.jc_filled[k].take() {
+                    Some(l) => l.iter().for_each(|&s| half[s as usize] = JumpEnt::EMPTY),
+                    None => half.fill(JumpEnt::EMPTY),
+                }
+                self.jc_pages[k].clear();
             }
         }
     }
@@ -470,6 +534,42 @@ impl Cpu {
         if !user {
             self.tlb.set_global(EX, slot);
         }
+        self.tlb.note(user, EX, slot);
         Ok(pa)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clearing only what was filled must leave the same table as looking at all of it.
+    #[test]
+    fn flush_address_space_clears_everything_not_global() {
+        let mut seed = 1u64;
+        for fills in [0, 1, 50, 1000, 1024, 1025, 5000] {
+            let mut t = Box::new(Tlb::new());
+            for _ in 0..2 {
+                for _ in 0..fills {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let r = (seed >> 33) as usize;
+                    let (user, acc) = (r & 1 != 0, (r >> 1) % 3);
+                    t.walked_global = r >> 4 & 1 != 0;
+                    let slot = (r >> 5) % if acc == EX { ITLB_SIZE } else { TLB_SIZE };
+                    let e = TlbEnt { tag: r as u64 & !1 | t.walked_global as u64, addend: 7 };
+                    if acc == EX { t.code[user as usize][slot] = e } else { t.data[user as usize][acc][slot] = e }
+                    if !user {
+                        t.set_global(acc, slot);
+                    }
+                    t.note(user, acc, slot);
+                }
+                let global: usize = t.data[0].iter().flatten().chain(&t.code[0]).filter(|e| e.addend == 7 && e.tag & 1 != 0).count();
+                t.flush_address_space();
+                assert!(t.data[1].iter().flatten().chain(&t.code[1]).all(|e| e.tag == BAD));
+                let left: Vec<_> = t.data[0].iter().flatten().chain(&t.code[0]).filter(|e| e.addend == 7).collect();
+                assert!(left.iter().all(|e| e.tag & 1 != 0));
+                assert_eq!(left.len(), global);
+            }
+        }
     }
 }
