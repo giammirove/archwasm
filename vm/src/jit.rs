@@ -217,6 +217,8 @@ struct Emit<'a> {
     syms: [Sym; 16],
     abs: u32,
     next_sym: u32,
+    /// Numbers given to sums of a base and a scaled index.
+    sums: std::collections::HashMap<(u32, u32, u8), u32>,
     /// Symbolic value of VA.
     va: Sym,
     /// Label depth of the current block; anything deeper is conditional.
@@ -277,6 +279,7 @@ pub fn compile(r: &Region, cpu: *mut Cpu, user: bool, history: &History) -> Comp
         syms: [Sym { id: 0, off: 0 }; 16],
         abs: 0,
         next_sym: 0,
+        sums: Default::default(),
         va: Sym { id: 0, off: 0 },
         base_depth: 0,
         groups: vec![],
@@ -928,13 +931,13 @@ impl Emit<'_> {
     }
     fn ea(&mut self, i: &Insn) {
         self.lea(i);
-        self.va = if i.seg != SEG_NONE || i.index != NOREG || i.addr32 || i.base == NOREG {
+        self.va = if i.seg != SEG_NONE || i.addr32 {
             self.fresh()
         } else if i.base == RIP {
             Sym { id: self.abs, off: self.next.wrapping_add(i.disp as u64) as i64 }
         } else {
-            let b = self.syms[i.base as usize];
-            Sym { id: b.id, off: b.off.wrapping_add(i.disp) }
+            let syms = self.syms;
+            self.sum(i, &syms)
         };
         if i.seg != SEG_NONE {
             let s = if i.seg == SEG_FS { FS } else { GS };
@@ -943,6 +946,24 @@ impl Emit<'_> {
             self.c.op(I64_ADD);
         }
         self.c.set(VA);
+    }
+
+    /// The value base + index * scale + displacement for these register values. The same sum
+    /// of the same values gets the same number.
+    fn sum(&mut self, i: &Insn, syms: &[Sym; 16]) -> Sym {
+        let of = |r: u8| if r == NOREG { Sym { id: 0, off: 0 } } else { syms[r as usize] };
+        let (b, x) = (of(i.base), of(i.index));
+        let off = b.off.wrapping_add(x.off.wrapping_shl(i.scale as u32)).wrapping_add(i.disp);
+        if i.index == NOREG && i.base != NOREG {
+            return Sym { id: b.id, off };
+        }
+        let key = (b.id, x.id, i.scale);
+        let next = &mut self.next_sym;
+        let id = *self.sums.entry(key).or_insert_with(|| {
+            *next += 1;
+            *next
+        });
+        Sym { id, off }
     }
 
     fn fresh(&mut self) -> Sym {
@@ -978,6 +999,12 @@ impl Emit<'_> {
             return;
         }
         let (dst, src, off) = match i.op {
+            0x8d if i.base != RIP && i.index != NOREG && !i.addr32 => {
+                if self.syms[i.reg as usize] != before[i.reg as usize] && self.one_renewed(before) {
+                    self.syms[i.reg as usize] = self.sum(i, before);
+                }
+                return;
+            }
             0x81 | 0x83 if i.rm_is_reg && i.reg & 7 == 0 => (i.rm, i.rm, i.imm),
             0x81 | 0x83 if i.rm_is_reg && i.reg & 7 == 5 => (i.rm, i.rm, i.imm.wrapping_neg()),
             0x89 if i.rm_is_reg => (i.rm, i.reg, 0),
@@ -1103,7 +1130,9 @@ impl Emit<'_> {
         c.ops(&[I64_SHR_U, I32_WRAP]);
         c.i32(((1 << TLB_BITS) - 1) << 4);
         c.op(I32_AND);
-        c.set(TI);
+        c.tee(TI);
+        // The entry first: V8 makes fewer instructions of it this way round.
+        c.mem(0x29, table);
         c.get(va);
         if size > 1 {
             c.i64(size as i64 - 1);
@@ -1111,8 +1140,6 @@ impl Emit<'_> {
         }
         c.i64(-4096);
         c.op(I64_AND);
-        c.get(TI);
-        c.mem(0x29, table);
         c.op(I64_EQ);
         table + 8
     }
